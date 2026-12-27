@@ -8958,16 +8958,19 @@ mod tests {
 
     async fn navigate_with_modules(
         name: &str,
+        allow_private_network: bool,
         mut resolve: impl FnMut(&str) -> obscura_js::ops::InterceptResolution,
     ) -> (Page, Vec<(String, String)>) {
         let context = Arc::new(BrowserContext::with_storage_and_network(
-            name.into(), None, false, None, None, true,
+            name.into(), None, false, None, None, allow_private_network,
         ));
         let mut page = Page::new(name.into(), context);
         let mut requests = page.enable_interception();
         let mut seen = Vec::new();
         {
-            let navigation = page.navigate("http://127.0.0.1:9/app/");
+            let navigation = page.navigate(if allow_private_network {
+                "http://127.0.0.1:9/app/"
+            } else { "http://example.test/app/" });
             tokio::pin!(navigation);
             loop {
                 tokio::select! {
@@ -9001,7 +9004,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn module_interception_fulfills_entry_static_and_dynamic_imports() {
-        let (mut page, seen) = navigate_with_modules("module-interception-fulfill", |path| match path {
+        let (mut page, seen) = navigate_with_modules("module-interception-fulfill", true, |path| match path {
             "/app/" => fulfilled("text/html", MODULE_DOCUMENT),
             "/app/main.js" => fulfilled("text/javascript",
                 "import {dep} from './dep.js'; const {dyn} = await import('./dyn.js');\
@@ -9035,7 +9038,7 @@ mod tests {
             let body = "globalThis.__continued = import.meta.url;";
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         });
-        let (mut page, _) = navigate_with_modules("module-interception-continue", |path| match path {
+        let (mut page, _) = navigate_with_modules("module-interception-continue", true, |path| match path {
             "/app/" => fulfilled("text/html", MODULE_DOCUMENT),
             _ => obscura_js::ops::InterceptResolution::Continue {
                 url: Some(target.clone()), method: None, body: None,
@@ -9048,8 +9051,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn module_interception_rejects_private_network_rewrites() {
+        let (mut page, seen) = navigate_with_modules("module-interception-private", false, |path| match path {
+            "/app/" => fulfilled("text/html", MODULE_DOCUMENT),
+            _ => obscura_js::ops::InterceptResolution::Continue {
+                url: Some("http://127.0.0.1:9/rewritten.js".into()),
+                method: None, headers: None, body: None,
+            },
+        }).await;
+        let error = page.http_client
+            .fetch(&url::Url::parse("http://127.0.0.1:9/rewritten.js").unwrap()).await
+            .unwrap_err().to_string();
+        assert!(error.contains("private"), "the private-network gate must be on: {error}");
+        page.sync_js_network_events();
+        assert_eq!(seen.len(), 1);
+        let event = page.network_events.iter().find(|event| event.request_id == seen[0].1)
+            .expect("a refused module must still finish as a network event");
+        assert!(event.intercepted); assert_eq!(event.status, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn module_interception_failure_does_not_run_the_module() {
-        let (mut page, seen) = navigate_with_modules("module-interception-fail", |path| match path {
+        let (mut page, seen) = navigate_with_modules("module-interception-fail", true, |path| match path {
             "/app/" => fulfilled("text/html", MODULE_DOCUMENT),
             _ => obscura_js::ops::InterceptResolution::Fail { reason: "Aborted".into() },
         }).await;
