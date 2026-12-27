@@ -6334,9 +6334,12 @@ class Element extends Node {
     // No layout engine (default build): synthesize a deterministic position
     // from the node id so Playwright's actionability polling still gets a
     // stable, distinct rect for hit-testing (issue #45).
-    // Every nid prefers one cell in a 12-column grid for a 1280x720 viewport;
-    // an element measured while that cell is taken gets the next free one.
-    const VW = 1280, VH = 720, COLS = 12, CW = 100, CH = 20, GX = 110, GY = 30;
+    // Every nid prefers one cell in a grid sized for a 1280x720 viewport;
+    // an element measured while that cell is taken gets the next free one. A
+    // smaller viewport has fewer cells, so that every centre can be clicked.
+    const VW = Math.min(1280, globalThis.innerWidth || 1280), VH = Math.min(720, globalThis.innerHeight || 720);
+    const CW = 100, CH = 20, GX = 110, GY = 30;
+    const COLS = Math.max(1, Math.floor((VW - 60) / GX) + 1);
     const rowsPerScreen = Math.max(1, Math.floor((VH - 10) / GY));
     const nid = this._nid | 0;
     const cell = _syntheticCell(this,
@@ -21898,7 +21901,10 @@ function _syntheticCell(element, preferred, count) {
   const nid = element._nid;
   const held = _cells.get(nid);
   const owner = held === undefined ? undefined : _cellOwners.get(held);
-  if (owner && owner.nid === nid) return held;
+  if (owner && owner.nid === nid) {
+    if (held < count) return held;
+    _cellOwners.delete(held);
+  }
   if (!_measuring || !element.isConnected) return preferred;
   for (let step = 0; step < 32; step++) {
     const cell = (preferred + step) % count;

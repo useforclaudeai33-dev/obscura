@@ -7104,7 +7104,9 @@ mod tests {
     fn element_measured_cells_stay_apart_without_layout() {
         let markup = "<button></button>".repeat(400);
         let mut rt = setup_runtime(&format!("<main>{markup}</main>"));
-        assert_eq!(rt.evaluate(r#"(() => {
+        // The runtime picks a random screen unless told otherwise.
+        assert_eq!(rt.evaluate(r#"[[1280, 720], [1000, 560]].map(([width, height]) => {
+            globalThis.innerWidth = width; globalThis.innerHeight = height;
             const all = [...document.querySelectorAll('button')];
             // Far enough apart in the document to prefer the same cells.
             const some = [...all.slice(0, 20), ...all.slice(270, 300)];
@@ -7114,7 +7116,7 @@ mod tests {
             return [new Set(points.map(String)).size === some.length,
                 some.every((button, i) => document.elementFromPoint(...points[i]) === button),
                 some.every((button, i) => String(at(button)) === String(points[i]))];
-        })()"#).unwrap(), serde_json::json!([true, true, true]));
+        })"#).unwrap(), serde_json::json!([[true, true, true], [true, true, true]]));
     }
 
     #[test]
