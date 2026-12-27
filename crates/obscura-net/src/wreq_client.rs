@@ -463,7 +463,8 @@ impl StealthHttpClient {
                 .header("accept", request.accept())
                 .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
                 .header("sec-fetch-mode", request.mode.header_value())
-                .header("sec-fetch-dest", request.destination());
+                .header("sec-fetch-dest", request.destination())
+                .header("priority", request.priority());
             if let Some(languages) = crate::identity_overrides().accept_language() {
                 req = req.header("accept-language", languages);
             }

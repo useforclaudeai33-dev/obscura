@@ -363,6 +363,18 @@ impl ResourceRequest {
         }
     }
 
+    /// The RFC 9218 priority Chrome gives this kind of request.
+    #[cfg(feature = "stealth")]
+    pub(crate) fn priority(&self) -> &'static str {
+        match self.resource_type {
+            ResourceType::Document => "u=0, i",
+            ResourceType::Stylesheet | ResourceType::Font => "u=0",
+            ResourceType::Script => "u=1",
+            ResourceType::Image => "u=2, i",
+            ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => "u=1, i",
+        }
+    }
+
     pub(crate) fn accept(&self) -> &'static str {
         match self.resource_type {
             ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",

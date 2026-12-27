@@ -25,6 +25,8 @@ const __obscuraCore = globalThis.Deno.core;
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
+    '__obscura_hover_target', '__obscura_mouse_down', '__obscura_mouse_over_target',
+    '__obscura_focused', '__currentScriptNid',
     '__obscura_webdriverClear', '__obscura_webdriverClearEligibility',
     '__obscura_webdriverLinkTextMatches', '__obscura_webdriverElementInfo',
     '__obscura_wrapNode',
@@ -5554,7 +5556,13 @@ class Element extends Node {
       const r = _urlResolveOp(raw, _domParse("document_url") || "about:blank");
       return r !== null ? r : raw;
     }
-    return this.getAttribute("href") || "";
+    const raw = this.getAttribute("href");
+    if (ln === 'link' && raw) {
+      // https://html.spec.whatwg.org/multipage/semantics.html#dom-link-href
+      const r = _urlResolveOp(raw, _anchorBase());
+      return r !== null ? r : raw;
+    }
+    return raw || "";
   }
   set href(v) { this.setAttribute("href", v); }
   // HTMLHyperlinkElementUtils / HTMLAnchorElement reflected content
@@ -8244,10 +8252,15 @@ class HTMLMediaElement extends Element {
   get currentTime() { return 0; }
   set currentTime(v) {}
   get duration() { return NaN; }
-  get volume() { return 1; }
-  set volume(v) {}
-  get muted() { return false; }
-  set muted(v) {}
+  get volume() { return this._mediaVolume ?? 1; }
+  set volume(v) {
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.");
+    if (v < 0 || v > 1) throw new DOMException("Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (" + v + ") is outside the range [0, 1].", "IndexSizeError");
+    this._mediaVolume = v;
+  }
+  get muted() { return this._mediaMuted ?? this.hasAttribute("muted"); }
+  set muted(v) { this._mediaMuted = !!v; }
   get src() {
     const raw = this.getAttribute("src");
     if (!raw) return "";
@@ -19176,44 +19189,282 @@ if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe !== 'func
   _markNative(Document.parseHTMLUnsafe);
 }
 
+// Web Audio for an engine without an audio device or decoder: the whole graph
+// can be built, scheduled and torn down, and it renders silence. Sources still
+// end on time, because players free their voices from `ended`.
 globalThis.AudioBuffer = class AudioBuffer {
+  // Channel data is allocated on first use; most buffers are only ever played.
+  #channels = [];
   constructor(opts) {
     var o = (typeof opts === 'object' && opts !== null) ? opts : {};
     this.numberOfChannels = o.numberOfChannels || 1;
     this.length = o.length || 0;
     this.sampleRate = o.sampleRate || 44100;
     this.duration = this.length / (this.sampleRate || 44100);
-    this._chs = [];
-    for (var c = 0; c < this.numberOfChannels; c++) this._chs.push(new Float32Array(this.length));
   }
-  getChannelData(c) { return this._chs[c] || this._chs[0] || new Float32Array(0); }
-  copyFromChannel(dst, ch, start) { var s=this._chs[ch]||this._chs[0]; start=start||0; for(var i=0;i<dst.length;i++) dst[i]=(s&&s[start+i])||0; }
-  copyToChannel(src, ch, start) { var d=this._chs[ch]||this._chs[0]; start=start||0; if(d) for(var i=0;i<src.length;i++) d[start+i]=src[i]; }
+  getChannelData(c) {
+    c = c >>> 0;
+    if (c >= this.numberOfChannels) c = 0;
+    return this.#channels[c] ||= new Float32Array(this.length);
+  }
+  copyFromChannel(dst, ch, start) { var s=this.getChannelData(ch); start=start||0; for(var i=0;i<dst.length;i++) dst[i]=s[start+i]||0; }
+  copyToChannel(src, ch, start) { var d=this.getChannelData(ch); start=start||0; for(var i=0;i<src.length;i++) d[start+i]=src[i]; }
 };
-globalThis.AudioContext = class AudioContext {
-  constructor() { this.sampleRate=_fp('audioSampleRate'); this.state='running'; this.currentTime=0; this.baseLatency=_fp('audioBaseLatency'); this.destination={maxChannelCount:2,numberOfInputs:1,numberOfOutputs:0,channelCount:2}; this._listeners={}; }
-  addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type]=[]; this._listeners[type].push(fn); }
-  removeEventListener(type, fn) { if (this._listeners[type]) this._listeners[type]=this._listeners[type].filter(h=>h!==fn); }
-  _ap(v, min=-3.4028235e38, max=3.4028235e38) { return { value: v, defaultValue: v, minValue: min, maxValue: max, setValueAtTime(){} }; }
-  createOscillator() { return {context:this,type:'sine',frequency:this._ap(440, -22050, 22050),detune:this._ap(0, -153600, 153600),connect(){},start(){},stop(){},disconnect(){},addEventListener(){},removeEventListener(){}}; }
-  createDynamicsCompressor() { return {context:this,threshold:this._ap(_fp('compThreshold'), -100, 0),knee:this._ap(_fp('compKnee'), 0, 40),ratio:this._ap(_fp('compRatio'), 1, 20),attack:this._ap(0.003, 0, 1),release:this._ap(0.25, 0, 1),reduction:0,connect(){},disconnect(){}}; }
-  createAnalyser() {
-    return {context:this,fftSize:2048,frequencyBinCount:1024,channelCount:2,channelCountMode:'max',channelInterpretation:'speakers',maxDecibels:-30,minDecibels:-100,numberOfInputs:1,numberOfOutputs:1,smoothingTimeConstant:0.8,connect(){},disconnect(){},
-      getByteFrequencyData(a){for(let i=0;i<a.length;i++)a[i]=Math.floor(_fpRand(600+i)*10);},
-      getFloatFrequencyData(a){for(let i=0;i<a.length;i++)a[i]=-100+_fpRand(700+i)*5;}
-    };
+globalThis.AudioParam = class AudioParam {
+  #value; #default; #min; #max;
+  constructor(token, value, min = -3.4028234663852886e38, max = 3.4028234663852886e38) {
+    if (token !== _audioToken) throw new TypeError("Illegal constructor");
+    this.#value = this.#default = value; this.#min = min; this.#max = max;
   }
-  createGain() { return {context:this,gain:this._ap(1),connect(){},disconnect(){}}; }
-  createBiquadFilter() { return {context:this,type:'lowpass',frequency:this._ap(350, 0, 22050),Q:this._ap(1, 0.0001, 1000),gain:this._ap(0, -40, 40),connect(){},disconnect(){}}; }
-  createBufferSource() { return {context:this,buffer:null,connect(){},start(){},stop(){},disconnect(){},loop:false}; }
+  get value() { return this.#value; }
+  set value(v) {
+    v = +v;
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'value' property on 'AudioParam': The provided float value is non-finite.");
+    this.#value = Math.min(this.#max, Math.max(this.#min, v));
+  }
+  get defaultValue() { return this.#default; }
+  get minValue() { return this.#min; }
+  get maxValue() { return this.#max; }
+  get automationRate() { return 'a-rate'; }
+  set automationRate(_rate) {}
+  // Nothing is rendered, so an automation takes its final value at once.
+  setValueAtTime(value, _startTime) { this.value = value; return this; }
+  linearRampToValueAtTime(value, _endTime) { this.value = value; return this; }
+  exponentialRampToValueAtTime(value, _endTime) {
+    if (+value === 0) throw new RangeError("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (0) should not be in the range (-1.40130e-45, 1.40130e-45).");
+    this.value = value; return this;
+  }
+  setTargetAtTime(target, _startTime, _timeConstant) { this.value = target; return this; }
+  setValueCurveAtTime(values, _startTime, _duration) { if (values.length) this.value = values[values.length - 1]; return this; }
+  cancelScheduledValues(_cancelTime) { return this; }
+  cancelAndHoldAtTime(_cancelTime) { return this; }
+};
+const _audioToken = {};
+globalThis.AudioNode = class AudioNode extends EventTarget {
+  #context; #inputs; #outputs;
+  constructor(context, inputs = 1, outputs = 1) {
+    super();
+    if (!(context instanceof BaseAudioContext)) throw new TypeError("Illegal constructor");
+    this.#context = context; this.#inputs = inputs; this.#outputs = outputs;
+    this.channelCount = 2; this.channelCountMode = 'max'; this.channelInterpretation = 'speakers';
+  }
+  get context() { return this.#context; }
+  get numberOfInputs() { return this.#inputs; }
+  get numberOfOutputs() { return this.#outputs; }
+  connect(destination) {
+    if (destination instanceof AudioNode) return destination;
+    if (destination instanceof AudioParam) return undefined;
+    throw new TypeError("Failed to execute 'connect' on 'AudioNode': Overload resolution failed.");
+  }
+  disconnect() {}
+};
+const _audioParam = (value, min, max) => new AudioParam(_audioToken, value, min, max);
+globalThis.AudioDestinationNode = class AudioDestinationNode extends AudioNode {
+  constructor(context, token) {
+    if (token !== _audioToken) throw new TypeError("Illegal constructor");
+    super(context, 1, 0); this.channelCountMode = 'explicit';
+  }
+  get maxChannelCount() { return 2; }
+};
+globalThis.AudioScheduledSourceNode = class AudioScheduledSourceNode extends AudioNode {
+  #start = null; #end = Infinity; #timer = 0; #onended = null;
+  constructor(context) { super(context, 0, 1); }
+  get onended() { return this.#onended; }
+  set onended(fn) { this.#onended = typeof fn === 'function' ? fn : null; }
+  start(when = 0) { this._begin(when, Infinity); }
+  stop(when = 0) {
+    if (this.#start === null) throw new DOMException("Failed to execute 'stop' on 'AudioScheduledSourceNode': cannot call stop without calling start first.", "InvalidStateError");
+    this.#end = Math.min(this.#end, Math.max(+when || 0, this.context.currentTime));
+    this.#schedule();
+  }
+  _begin(when, duration) {
+    if (this.#start !== null) throw new DOMException("Failed to execute 'start' on 'AudioScheduledSourceNode': cannot call start more than once.", "InvalidStateError");
+    this.#start = Math.max(+when || 0, this.context.currentTime);
+    this.#end = this.#start + duration;
+    this.#schedule();
+  }
+  #schedule() {
+    if (this.#timer) clearTimeout(this.#timer);
+    this.#timer = 0;
+    if (this.#end === Infinity) return;
+    this.#timer = setTimeout(() => {
+      this.#timer = 0;
+      const event = new Event('ended');
+      if (this.#onended) { try { this.#onended.call(this, event); } catch (e) { console.error(e); } }
+      this.dispatchEvent(event);
+    }, Math.max(0, (this.#end - this.context.currentTime) * 1000));
+  }
+};
+Object.defineProperty(AudioScheduledSourceNode.prototype, '_begin', { enumerable: false });
+globalThis.OscillatorNode = class OscillatorNode extends AudioScheduledSourceNode {
+  constructor(context, options = {}) {
+    super(context);
+    this.type = options.type || 'sine';
+    this.frequency = _audioParam(options.frequency ?? 440, -22050, 22050);
+    this.detune = _audioParam(options.detune ?? 0, -153600, 153600);
+  }
+  setPeriodicWave(_wave) { this.type = 'custom'; }
+};
+globalThis.ConstantSourceNode = class ConstantSourceNode extends AudioScheduledSourceNode {
+  constructor(context, options = {}) { super(context); this.offset = _audioParam(options.offset ?? 1); }
+};
+globalThis.AudioBufferSourceNode = class AudioBufferSourceNode extends AudioScheduledSourceNode {
+  constructor(context, options = {}) {
+    super(context);
+    this.buffer = options.buffer ?? null;
+    this.playbackRate = _audioParam(options.playbackRate ?? 1);
+    this.detune = _audioParam(options.detune ?? 0);
+    this.loop = !!options.loop; this.loopStart = options.loopStart ?? 0; this.loopEnd = options.loopEnd ?? 0;
+  }
+  start(when = 0, offset = 0, duration = Infinity) {
+    const rate = Math.abs(this.playbackRate.value * 2 ** (this.detune.value / 1200)) || 1;
+    const rest = this.loop ? Infinity : Math.max(0, (this.buffer ? this.buffer.duration : 0) - (+offset || 0));
+    this._begin(when, Math.min(rest, duration) / rate);
+  }
+};
+globalThis.GainNode = class GainNode extends AudioNode {
+  constructor(context, options = {}) { super(context); this.gain = _audioParam(options.gain ?? 1); }
+};
+globalThis.StereoPannerNode = class StereoPannerNode extends AudioNode {
+  constructor(context, options = {}) { super(context); this.channelCountMode = 'clamped-max'; this.pan = _audioParam(options.pan ?? 0, -1, 1); }
+};
+globalThis.DelayNode = class DelayNode extends AudioNode {
+  constructor(context, options = {}) { super(context); this.delayTime = _audioParam(options.delayTime ?? 0, 0, options.maxDelayTime ?? 1); }
+};
+globalThis.BiquadFilterNode = class BiquadFilterNode extends AudioNode {
+  constructor(context, options = {}) {
+    super(context);
+    this.type = options.type || 'lowpass';
+    this.frequency = _audioParam(options.frequency ?? 350, 0, 22050);
+    this.detune = _audioParam(options.detune ?? 0, -153600, 153600);
+    this.Q = _audioParam(options.Q ?? 1);
+    this.gain = _audioParam(options.gain ?? 0, -3.4028234663852886e38, 1541.273681640625);
+  }
+  getFrequencyResponse(_frequencies, magnitude, phase) { magnitude.fill(1); phase.fill(0); }
+};
+globalThis.DynamicsCompressorNode = class DynamicsCompressorNode extends AudioNode {
+  constructor(context) {
+    super(context);
+    this.channelCountMode = 'clamped-max';
+    this.threshold = _audioParam(_fp('compThreshold'), -100, 0);
+    this.knee = _audioParam(_fp('compKnee'), 0, 40);
+    this.ratio = _audioParam(_fp('compRatio'), 1, 20);
+    this.attack = _audioParam(0.003, 0, 1);
+    this.release = _audioParam(0.25, 0, 1);
+  }
+  get reduction() { return 0; }
+};
+globalThis.WaveShaperNode = class WaveShaperNode extends AudioNode {
+  constructor(context, options = {}) { super(context); this.curve = options.curve ?? null; this.oversample = options.oversample || 'none'; }
+};
+globalThis.ConvolverNode = class ConvolverNode extends AudioNode {
+  constructor(context, options = {}) { super(context); this.channelCountMode = 'clamped-max'; this.buffer = options.buffer ?? null; this.normalize = !options.disableNormalization; }
+};
+globalThis.ChannelSplitterNode = class ChannelSplitterNode extends AudioNode {
+  constructor(context, options = {}) { super(context, 1, options.numberOfOutputs ?? 6); }
+};
+globalThis.ChannelMergerNode = class ChannelMergerNode extends AudioNode {
+  constructor(context, options = {}) { super(context, options.numberOfInputs ?? 6, 1); this.channelCount = 1; this.channelCountMode = 'explicit'; }
+};
+globalThis.PannerNode = class PannerNode extends AudioNode {
+  constructor(context, options = {}) {
+    super(context);
+    this.channelCountMode = 'clamped-max';
+    for (const [name, value] of [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['orientationX', 1], ['orientationY', 0], ['orientationZ', 0]]) this[name] = _audioParam(options[name] ?? value);
+    this.panningModel = options.panningModel || 'equalpower'; this.distanceModel = options.distanceModel || 'inverse';
+    this.refDistance = options.refDistance ?? 1; this.maxDistance = options.maxDistance ?? 10000; this.rolloffFactor = options.rolloffFactor ?? 1;
+    this.coneInnerAngle = options.coneInnerAngle ?? 360; this.coneOuterAngle = options.coneOuterAngle ?? 360; this.coneOuterGain = options.coneOuterGain ?? 0;
+  }
+  setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+  setOrientation(x, y, z) { this.orientationX.value = x; this.orientationY.value = y; this.orientationZ.value = z; }
+};
+globalThis.AnalyserNode = class AnalyserNode extends AudioNode {
+  constructor(context, options = {}) {
+    super(context);
+    this.fftSize = options.fftSize ?? 2048;
+    this.minDecibels = options.minDecibels ?? -100; this.maxDecibels = options.maxDecibels ?? -30;
+    this.smoothingTimeConstant = options.smoothingTimeConstant ?? 0.8;
+  }
+  get frequencyBinCount() { return this.fftSize / 2; }
+  getByteFrequencyData(a) { for (let i=0;i<a.length;i++) a[i]=Math.floor(_fpRand(600+i)*10); }
+  getFloatFrequencyData(a) { for (let i=0;i<a.length;i++) a[i]=-100+_fpRand(700+i)*5; }
+  getByteTimeDomainData(a) { a.fill(128); }
+  getFloatTimeDomainData(a) { a.fill(0); }
+};
+globalThis.MediaElementAudioSourceNode = class MediaElementAudioSourceNode extends AudioNode {
+  constructor(context, options) { super(context, 0, 1); this.mediaElement = options.mediaElement; }
+};
+globalThis.PeriodicWave = class PeriodicWave { constructor(_context, _options) {} };
+globalThis.AudioListener = class AudioListener {
+  constructor(token) {
+    if (token !== _audioToken) throw new TypeError("Illegal constructor");
+    for (const [name, value] of [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['forwardX', 0], ['forwardY', 0], ['forwardZ', -1], ['upX', 0], ['upY', 1], ['upZ', 0]]) this[name] = _audioParam(value);
+  }
+  setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+  setOrientation(x, y, z, ux, uy, uz) { this.forwardX.value = x; this.forwardY.value = y; this.forwardZ.value = z; this.upX.value = ux; this.upY.value = uy; this.upZ.value = uz; }
+};
+globalThis.BaseAudioContext = class BaseAudioContext extends EventTarget {
+  #destination; #listener; #state = 'running'; #elapsed = 0; #since = _performanceNow(); #onstatechange = null;
+  constructor() {
+    super();
+    if (new.target === BaseAudioContext) throw new TypeError("Illegal constructor");
+    this.sampleRate = _fp('audioSampleRate');
+  }
+  get destination() { return this.#destination ||= new AudioDestinationNode(this, _audioToken); }
+  get listener() { return this.#listener ||= new AudioListener(_audioToken); }
+  get state() { return this.#state; }
+  get currentTime() { return this.#elapsed + (this.#state === 'running' ? (_performanceNow() - this.#since) / 1000 : 0); }
+  get onstatechange() { return this.#onstatechange; }
+  set onstatechange(fn) { this.#onstatechange = typeof fn === 'function' ? fn : null; }
+  _setState(state) {
+    if (this.#state === 'closed') return Promise.reject(new DOMException("Cannot change the state of a closed AudioContext.", "InvalidStateError"));
+    if (state === this.#state) return Promise.resolve();
+    this.#elapsed = this.currentTime; this.#since = _performanceNow(); this.#state = state;
+    return Promise.resolve().then(() => {
+      const event = new Event('statechange');
+      if (this.#onstatechange) { try { this.#onstatechange.call(this, event); } catch (e) { console.error(e); } }
+      this.dispatchEvent(event);
+    });
+  }
+  createOscillator() { return new OscillatorNode(this); }
+  createConstantSource() { return new ConstantSourceNode(this); }
+  createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+  createAnalyser() { return new AnalyserNode(this); }
+  createGain() { return new GainNode(this); }
+  createStereoPanner() { return new StereoPannerNode(this); }
+  createPanner() { return new PannerNode(this); }
+  createDelay(maxDelayTime = 1) { return new DelayNode(this, { maxDelayTime }); }
+  createBiquadFilter() { return new BiquadFilterNode(this); }
+  createWaveShaper() { return new WaveShaperNode(this); }
+  createConvolver() { return new ConvolverNode(this); }
+  createChannelSplitter(numberOfOutputs = 6) { return new ChannelSplitterNode(this, { numberOfOutputs }); }
+  createChannelMerger(numberOfInputs = 6) { return new ChannelMergerNode(this, { numberOfInputs }); }
+  createBufferSource() { return new AudioBufferSourceNode(this); }
+  createPeriodicWave(real, imag) { return new PeriodicWave(this, { real, imag }); }
   createBuffer(ch,len,rate) { return new globalThis.AudioBuffer({numberOfChannels:ch||1,length:len||0,sampleRate:rate||44100}); }
-  createScriptProcessor() { return {connect(){},disconnect(){},onaudioprocess:null}; }
-  decodeAudioData(buf) { return Promise.resolve(this.createBuffer(2,44100,44100)); }
-  resume() { this.state='running'; return Promise.resolve(); }
-  suspend() { this.state='suspended'; return Promise.resolve(); }
-  close() { this.state='closed'; return Promise.resolve(); }
+  createScriptProcessor() { const node = new AudioNode(this); node.onaudioprocess = null; return node; }
+  // There is no decoder, which is what this error tells a page.
+  decodeAudioData(_data, _success, failure) {
+    const error = new DOMException("Unable to decode audio data", "EncodingError");
+    if (typeof failure === 'function') setTimeout(() => failure(error), 0);
+    return Promise.reject(error);
+  }
 };
-globalThis.OfflineAudioContext = class OfflineAudioContext extends AudioContext {
+Object.defineProperty(BaseAudioContext.prototype, '_setState', { enumerable: false });
+globalThis.AudioContext = class AudioContext extends BaseAudioContext {
+  constructor(options = {}) {
+    super();
+    if (options && options.sampleRate) this.sampleRate = +options.sampleRate;
+  }
+  get baseLatency() { return _fp('audioBaseLatency'); }
+  get outputLatency() { return 0; }
+  createMediaElementSource(mediaElement) { return new MediaElementAudioSourceNode(this, { mediaElement }); }
+  getOutputTimestamp() { return { contextTime: this.currentTime, performanceTime: _performanceNow() }; }
+  resume() { return this._setState('running'); }
+  suspend() { return this._setState('suspended'); }
+  close() { return this._setState('closed'); }
+};
+globalThis.OfflineAudioContext = class OfflineAudioContext extends BaseAudioContext {
   constructor(ch,len,rate) {
     super();
     if (typeof ch === 'object' && ch !== null) {
@@ -19225,6 +19476,7 @@ globalThis.OfflineAudioContext = class OfflineAudioContext extends AudioContext 
     }
     this.oncomplete = null;
   }
+  get currentTime() { return 0; }
   startRendering() {
     var self = this;
     var buf = this.createBuffer(1, self.length, 44100);
@@ -19244,14 +19496,12 @@ globalThis.OfflineAudioContext = class OfflineAudioContext extends AudioContext 
     // Fire oncomplete + 'complete' listeners on next microtask so callers
     // can register handlers synchronously after startRendering().
     var p = Promise.resolve().then(function() {
-      var evt = {renderedBuffer: buf, target: self, type: 'complete'};
+      var evt = new Event('complete');
+      Object.defineProperty(evt, 'renderedBuffer', { value: buf, enumerable: true });
       if (typeof self.oncomplete === 'function') {
         try { self.oncomplete(evt); } catch(e) {}
       }
-      var listeners = (self._listeners && self._listeners['complete']) || [];
-      for (var i = 0; i < listeners.length; i++) {
-        try { listeners[i](evt); } catch(e) {}
-      }
+      self.dispatchEvent(evt);
       return buf;
     });
     return p;
@@ -20403,11 +20653,15 @@ if (typeof Option === 'undefined') {
 }
 
 if (typeof Audio === 'undefined') {
-  globalThis.Audio = class Audio {
-    constructor(src) { this.src = src || ''; this.paused = true; this.volume = 1; this.currentTime = 0; this.duration = 0; }
-    play() { return Promise.resolve(); } pause() { this.paused = true; } load() {}
-    addEventListener() {} removeEventListener() {}
+  // Like Image above, a legacy factory for a real <audio> element, so
+  // `dataset`, attributes and events work on it.
+  globalThis.Audio = function Audio(src) {
+    const audio = document.createElement('audio');
+    audio.setAttribute('preload', 'auto');
+    if (src !== undefined) audio.src = src;
+    return audio;
   };
+  globalThis.Audio.prototype = globalThis.HTMLAudioElement.prototype;
 }
 
 if (typeof FileReader === 'undefined') {

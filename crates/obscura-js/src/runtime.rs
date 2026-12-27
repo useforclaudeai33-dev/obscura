@@ -6878,7 +6878,11 @@ mod tests {
             document.getElementById('target').click();
             globalThis.__obscura_await_rejected = false;
             globalThis.__obscura_page_owned = 42;
+            for (const name of ['__obscura_hover_target', '__obscura_mouse_down',
+                '__obscura_mouse_over_target', '__obscura_focused', '__currentScriptNid']) globalThis[name] = null;
             const names = ['__obscura_await_rejected', '__obscura_click_target',
+                '__obscura_hover_target', '__obscura_mouse_down', '__obscura_mouse_over_target',
+                '__obscura_focused', '__currentScriptNid',
                 '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
                 '__obscura_viewport_w', '__obscura_viewport_h'];
             const surfaces = [Object.keys(window), Object.getOwnPropertyNames(window),
@@ -6893,6 +6897,42 @@ mod tests {
         rt.set_screen_size_override(Some((1400.0, 900.0)), true);
         assert_eq!(rt.evaluate("[Reflect.ownKeys(window).includes('__obscura_screen_w'), screen.width]").unwrap(),
             serde_json::json!([false, 1400]));
+    }
+
+    #[test]
+    fn link_href_is_resolved_and_audio_is_an_element() {
+        let mut rt = setup_runtime("<link rel='modulepreload' href='./build/a.js'><link id='bare'>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const [link, bare] = document.querySelectorAll('link');
+            const audio = new Audio('/a.mp3');
+            audio.dataset.id = 'bgm';
+            audio.volume = 0.25;
+            return [link.href === new URL('./build/a.js', document.baseURI).href,
+                link.getAttribute('href'), bare.href, audio instanceof HTMLAudioElement,
+                audio.tagName, audio.dataset.id, audio.volume];
+        })()"#).unwrap(), serde_json::json!([true, "./build/a.js", "", true, "AUDIO", "bgm", 0.25]));
+    }
+
+    #[test]
+    fn web_audio_graphs_can_be_built_without_a_device() {
+        let mut rt = setup_runtime("<p></p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const context = new AudioContext();
+            const source = context.createBufferSource();
+            source.buffer = context.createBuffer(2, 480, 48000);
+            const pan = context.createStereoPanner(), gain = context.createGain();
+            let twice = '', illegal = '';
+            source.start();
+            try { source.start(); } catch (error) { twice = error.name; }
+            try { new AudioParam(); } catch (error) { illegal = error.message; }
+            return [source.connect(pan) === pan, pan.connect(gain) === gain,
+                gain.connect(context.destination) === context.destination,
+                gain.gain.setTargetAtTime(0.5, 0, 0.1) === gain.gain, gain.gain.value,
+                gain instanceof GainNode && gain instanceof AudioNode,
+                webkitAudioContext === AudioContext, context.state, twice, illegal,
+                Function.prototype.toString.call(AudioContext).includes('[native code]')];
+        })()"#).unwrap(), serde_json::json!([true, true, true, true, 0.5, true, true, "running",
+            "InvalidStateError", "Illegal constructor", true]));
     }
 
     #[test]
