@@ -64,7 +64,18 @@ pub enum InterceptResolution {
     },
 }
 
+/// A response held at the CDP Response stage, before the page sees it.
+#[derive(Debug, Clone)]
+pub struct InterceptedResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    /// The body after content decoding.
+    pub body: Vec<u8>,
+}
+
 pub struct InterceptedRequest {
+    /// Set when a finished response is paused instead of a request.
+    pub response: Option<InterceptedResponse>,
     pub request_id: String,
     pub page_id: String,
     pub url: String,
@@ -584,6 +595,8 @@ pub struct ObscuraState {
     /// `Fetch.enable` URL patterns. Only matching fetch()/XHR requests are
     /// sent to the interception channel; empty means every request.
     pub intercept_url_patterns: Vec<String>,
+    /// The patterns that asked for the Response stage.
+    pub intercept_response_patterns: Vec<String>,
     pub intercept_page_id: String,
     // Queue of (binding_name, payload) calls made by page JS via the
     // `op_binding_called` op. Drained by the CDP layer after each dispatch
@@ -922,6 +935,7 @@ impl ObscuraState {
             intercept_tx: None,
             intercept_enabled: false,
             intercept_url_patterns: Vec::new(),
+            intercept_response_patterns: Vec::new(),
             intercept_page_id: String::new(),
             pending_binding_calls: Vec::new(),
             pending_runtime_events: VecDeque::new(),
@@ -2341,7 +2355,7 @@ impl RenderResourceFetcher {
             let request_id = format!("render-{}", NEXT_RENDER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             let kind = if request.resource_type == ResourceType::Font { "Font" } else { "Image" };
             let (resolver, resolution) = tokio::sync::oneshot::channel();
-            if interception.tx.send(InterceptedRequest { request_id: request_id.clone(), page_id: interception.page_id.clone(),
+            if interception.tx.send(InterceptedRequest { response: None, request_id: request_id.clone(), page_id: interception.page_id.clone(),
                 url: url.to_string(), method: method.clone(), headers: request_headers,
                 resource_type: kind.into(), resolver }).is_ok() {
                 event = Some(JsNetworkEvent { request_id, intercepted: true, url: url.to_string(), method: method.clone(),
@@ -5021,6 +5035,7 @@ async fn intercept_redirect_hop(
     }
     let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
     let intercepted = InterceptedRequest {
+        response: None,
         request_id: request_id.to_string(),
         page_id: page_id.to_string(),
         url: next_url.to_string(),
@@ -5431,6 +5446,7 @@ async fn fetch_url_inner(
             serde_json::from_str(&headers_json).unwrap_or_default();
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
         let intercepted = InterceptedRequest {
+        response: None,
             request_id: request_id.clone(),
             page_id: page_id.clone(),
             url: url.clone(),

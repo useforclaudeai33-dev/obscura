@@ -339,6 +339,7 @@ pub struct Page {
     network_event_counter: u32,
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
+    pub intercept_response_patterns: Vec<String>,
     pub blocked_url_patterns: Vec<String>,
     intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<obscura_js::ops::InterceptedRequest>>,
     // Scripts to execute in the page's JS context BEFORE any of the page's
@@ -1512,6 +1513,7 @@ impl Page {
             network_event_counter: 0,
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
+            intercept_response_patterns: Vec::new(),
             blocked_url_patterns: Vec::new(),
             intercept_tx: None,
             preload_scripts: Vec::new(),
@@ -2228,7 +2230,7 @@ impl Page {
             request_headers.insert("Content-Type".into(), content_type.into());
         }
         let (resolver, resolution) = tokio::sync::oneshot::channel();
-        let request = InterceptedRequest {request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
+        let request = InterceptedRequest {response: None, request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
             page_id: self.id.clone(), url: url.to_string(), method: method.into(), headers: request_headers.clone(),
             resource_type: "Document".into(), resolver};
         if tx.send(request).is_err() { return Ok(None); }
@@ -2296,7 +2298,7 @@ impl Page {
         let headers = self.http_client.extra_headers.read().await.clone();
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let tx = self.intercept_tx.as_ref().ok_or_else(|| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
-        tx.send(InterceptedRequest { request_id: request_id.into(), page_id: self.id.clone(),
+        tx.send(InterceptedRequest { response: None, request_id: request_id.into(), page_id: self.id.clone(),
             url: url.to_string(), method: "GET".into(), headers: headers.clone(),
             resource_type: "Script".into(), resolver })
             .map_err(|_| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
@@ -2508,6 +2510,7 @@ impl Page {
         // with interception disabled and op_fetch_url would never intercept.
         rt.set_intercept_enabled(self.intercept_enabled);
         rt.set_intercept_url_patterns(self.intercept_block_patterns.clone());
+        rt.set_intercept_response_patterns(self.intercept_response_patterns.clone());
         #[cfg(feature = "render")]
         rt.set_intercept_block_patterns(self.intercept_block_patterns.clone());
         rt.set_runtime_events_enabled(self.runtime_events_enabled.get());
@@ -6475,6 +6478,7 @@ impl Page {
         if let Some(js) = &self.js {
             js.set_intercept_enabled(enabled);
             js.set_intercept_url_patterns(self.intercept_block_patterns.clone());
+            js.set_intercept_response_patterns(self.intercept_response_patterns.clone());
             // `Fetch.enable` assigns the patterns right before this call;
             // the renderer's loads follow the same interception policy.
             #[cfg(feature = "render")]
@@ -9051,6 +9055,61 @@ mod tests {
         server.await.unwrap();
         assert_eq!(page.js.as_mut().unwrap().evaluate("globalThis.__continued").unwrap(),
             serde_json::json!("http://127.0.0.1:9/app/main.js"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn module_interception_rewrites_a_finished_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new(); let mut chunk = [0; 4096];
+            while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                let length = socket.read(&mut chunk).await.unwrap(); assert!(length > 0);
+                bytes.extend_from_slice(&chunk[..length]);
+            }
+            let body = "globalThis.__stage = 'network';";
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nETag: one\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network(
+            "module-response".into(), None, false, None, None, true,
+        ));
+        let mut page = Page::new("module-response".into(), context);
+        let mut requests = page.enable_interception();
+        page.intercept_response_patterns = vec!["*/main.js".into()];
+        page.enable_intercept(true);
+        let mut stages = Vec::new();
+        {
+            let navigation = page.navigate(&origin);
+            tokio::pin!(navigation);
+            loop {
+                tokio::select! {
+                    result = &mut navigation => { result.unwrap(); break; }
+                    request = requests.recv() => {
+                        let request = request.unwrap();
+                        let resolution = if request.resource_type == "Document" {
+                            fulfilled("text/html", MODULE_DOCUMENT)
+                        } else if let Some(response) = &request.response {
+                            stages.push((request.request_id.clone(), response.status));
+                            assert_eq!(response.headers.get("etag").map(String::as_str), Some("one"));
+                            let body = String::from_utf8(response.body.clone()).unwrap();
+                            fulfilled("text/javascript", &body.replace("network", "rewritten"))
+                        } else {
+                            stages.push((request.request_id.clone(), 0));
+                            obscura_js::ops::InterceptResolution::Continue {
+                                url: None, method: None, headers: None, body: None,
+                            }
+                        };
+                        request.resolver.send(resolution).ok().unwrap();
+                    }
+                }
+            }
+        }
+        server.await.unwrap();
+        assert_eq!(page.js.as_mut().unwrap().evaluate("globalThis.__stage").unwrap(), serde_json::json!("rewritten"));
+        assert_eq!(stages.len(), 2);
+        assert_eq!((stages[0].0.as_str(), stages[0].1, stages[1].1), (stages[1].0.as_str(), 0, 200));
     }
 
     #[tokio::test(flavor = "current_thread")]

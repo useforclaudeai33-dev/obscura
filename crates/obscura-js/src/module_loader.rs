@@ -19,7 +19,7 @@ use deno_core::ModuleSpecifier;
 use deno_error::JsErrorBox;
 
 use crate::import_map::ImportMap;
-use crate::ops::{InterceptResolution, InterceptedRequest, should_intercept_url, ObscuraState, JsNetworkEvent, CachedNetworkResponseBody, StoredNetworkResponseBody, FetchNetworkGuard, record_network_completion};
+use crate::ops::{InterceptResolution, InterceptedRequest, InterceptedResponse, should_intercept_url, ObscuraState, JsNetworkEvent, CachedNetworkResponseBody, StoredNetworkResponseBody, FetchNetworkGuard, record_network_completion};
 
 /// Observable network activity for ES-module graphs.
 ///
@@ -367,6 +367,69 @@ fn module_interception(
     Ok(state.intercept_tx.clone().map(|tx| (tx, state.intercept_page_id.clone())))
 }
 
+/// Offer a finished module response to the client that asked for the Response
+/// stage. It may keep the response, replace it, or fail the module.
+async fn pause_module_response(
+    page_state: Option<&Weak<RefCell<ObscuraState>>>,
+    request_id: &str,
+    url: &str,
+    method: &str,
+    max_body: usize,
+    mut response: obscura_net::Response,
+) -> Result<obscura_net::Response, ModuleLoaderError> {
+    let channel = {
+        let Some(state) = page_state.and_then(Weak::upgrade) else { return Ok(response); };
+        let state = state.try_borrow()
+            .map_err(|_| io_err("Module loader page state is already borrowed".to_string()))?;
+        if response.status == 0 || state.intercept_response_patterns.is_empty()
+            || !should_intercept_url(state.intercept_enabled, &state.intercept_response_patterns, url)
+        {
+            return Ok(response);
+        }
+        state.intercept_tx.clone().map(|tx| (tx, state.intercept_page_id.clone()))
+    };
+    let Some((tx, page_id)) = channel else { return Ok(response); };
+    let (resolver, resolution) = tokio::sync::oneshot::channel();
+    let paused = InterceptedRequest {
+        response: Some(InterceptedResponse {
+            status: response.status,
+            headers: response.headers.clone(),
+            body: response.body.clone(),
+        }),
+        request_id: request_id.to_string(),
+        page_id,
+        url: url.to_string(),
+        method: method.to_string(),
+        headers: HashMap::new(),
+        resource_type: "Script".to_string(),
+        resolver,
+    };
+    if tx.send(paused).is_err() { return Ok(response); }
+    match resolution.await {
+        Ok(InterceptResolution::Continue { .. }) => Ok(response),
+        Ok(InterceptResolution::Fulfill { status, headers, body, body_base64 }) => {
+            response.body = if body_base64.is_empty() {
+                body.into_bytes()
+            } else {
+                BASE64.decode(body_base64).map_err(|error| {
+                    io_err(format!("Invalid fulfilled module body: {error}"))
+                })?
+            };
+            if response.body.len() > max_body {
+                return Err(io_err(format!("Fulfilled module {url} exceeds the response body limit")));
+            }
+            response.status = status;
+            response.headers = headers.into_iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value)).collect();
+            Ok(response)
+        }
+        Ok(InterceptResolution::Fail { reason }) => {
+            Err(io_err(format!("Module {url} was blocked by interception: {reason}")))
+        }
+        Err(_) => Err(io_err(format!("Module {url} interception was aborted"))),
+    }
+}
+
 /// Request-local changes from Fetch.continueRequest.
 struct ModuleOverrides {
     url: Option<ModuleSpecifier>,
@@ -436,6 +499,7 @@ async fn fetch_module(
         let (client, stealth, callbacks) = page_network.map_err(io_err)?;
         let request =
             obscura_net::ResourceRequest::module_script(&document_url, &referrer);
+        let max_body = request.max_response_bytes;
         let mut fulfilled = None;
         let mut overrides = None;
         // Module scripts pause for Fetch interception like classic scripts.
@@ -445,6 +509,7 @@ async fn fetch_module(
             let headers = client.extra_headers.read().await.clone();
             let (resolver, resolution) = tokio::sync::oneshot::channel();
             let paused = InterceptedRequest {
+                response: None,
                 request_id: request_id.clone(),
                 page_id,
                 url: url.clone(),
@@ -545,7 +610,8 @@ async fn fetch_module(
                 }
             }
         }
-        if let Some(response) = fulfilled {
+        let from_client = fulfilled.is_some();
+        let response = if let Some(response) = fulfilled {
             response
         } else if let Some(ModuleOverrides { url: rewrite, method, headers, body }) = overrides {
             let target = rewrite.as_ref().unwrap_or(&requested);
@@ -612,6 +678,19 @@ async fn fetch_module(
                 .map_err(|e| io_err(format!("Failed to fetch module {}: {}", url, e)))?
         };
         response
+        };
+        // A body the client supplied has no network response to offer.
+        if from_client {
+            response
+        } else {
+            let offered = pause_module_response(
+                page_state.as_ref(), &request_id, &url, &method, max_body, response,
+            ).await;
+            // The interception consumer reports its own refusal.
+            if offered.is_err() {
+                if let Some(guard) = &mut network_guard { guard.event = None; }
+            }
+            offered?
         }
     };
     // A response (including the blocked-tracker sentinel) is

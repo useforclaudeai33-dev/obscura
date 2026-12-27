@@ -34,7 +34,15 @@ pub enum FetchResolution {
 struct FetchSubscription {
     page_id: String,
     session_id: Option<String>,
-    patterns: Vec<(String, Option<String>)>,
+    patterns: Vec<FetchPattern>,
+}
+
+#[derive(Clone)]
+struct FetchPattern {
+    url: String,
+    resource_type: Option<String>,
+    /// `requestStage: "Response"`; only module scripts pause there.
+    response: bool,
 }
 
 pub(crate) struct FetchSubscriptionSnapshot {
@@ -43,18 +51,19 @@ pub(crate) struct FetchSubscriptionSnapshot {
 }
 
 fn matching_subscribers(subscriptions: &[FetchSubscription], configured: bool,
-    page_id: &str, url: &str, resource_type: &str) -> Option<Vec<Option<String>>> {
+    page_id: &str, url: &str, resource_type: &str, response: bool) -> Option<Vec<Option<String>>> {
     if !configured { return None; }
     Some(subscriptions.iter().rev().filter(|subscription|
-        subscription.page_id == page_id && subscription.patterns.iter().any(|(pattern, kind)|
-            kind.as_deref().is_none_or(|kind| kind == resource_type)
-                && obscura_browser::url_matches_cdp_pattern(pattern, url)))
+        subscription.page_id == page_id && subscription.patterns.iter().any(|pattern|
+            pattern.response == response
+                && pattern.resource_type.as_deref().is_none_or(|kind| kind == resource_type)
+                && obscura_browser::url_matches_cdp_pattern(&pattern.url, url)))
         .map(|subscription| subscription.session_id.clone()).collect())
 }
 
 impl FetchSubscriptionSnapshot {
-    pub(crate) fn subscribers(&self, page_id: &str, url: &str, resource_type: &str) -> Option<Vec<Option<String>>> {
-        matching_subscribers(&self.subscriptions, self.configured, page_id, url, resource_type)
+    pub(crate) fn subscribers(&self, page_id: &str, url: &str, resource_type: &str, response: bool) -> Option<Vec<Option<String>>> {
+        matching_subscribers(&self.subscriptions, self.configured, page_id, url, resource_type, response)
     }
 
     pub(crate) fn remove_session(&mut self, session_id: &Option<String>) {
@@ -83,8 +92,8 @@ impl FetchInterceptState {
         }
     }
 
-    pub(crate) fn subscribers(&self, page_id: &str, url: &str, resource_type: &str) -> Option<Vec<Option<String>>> {
-        matching_subscribers(&self.subscriptions, self.configured, page_id, url, resource_type)
+    pub(crate) fn subscribers(&self, page_id: &str, url: &str, resource_type: &str, response: bool) -> Option<Vec<Option<String>>> {
+        matching_subscribers(&self.subscriptions, self.configured, page_id, url, resource_type, response)
     }
 
     pub(crate) fn subscription_snapshot(&self) -> FetchSubscriptionSnapshot {
@@ -95,14 +104,18 @@ impl FetchInterceptState {
         self.subscriptions.retain(|subscription| &subscription.session_id != session_id);
         self.enabled = !self.subscriptions.is_empty();
         self.patterns = self.subscriptions.iter().flat_map(|subscription|
-            subscription.patterns.iter().map(|(pattern, _)| pattern.clone())).collect();
+            subscription.patterns.iter().map(|pattern| pattern.url.clone())).collect();
     }
 
     pub(crate) fn sync_page(&self, page: &mut obscura_browser::Page) {
         if !self.configured { return; }
         page.intercept_block_patterns = self.subscriptions.iter()
             .filter(|subscription| subscription.page_id == page.id)
-            .flat_map(|subscription| subscription.patterns.iter().map(|(pattern, _)| pattern.clone())).collect();
+            .flat_map(|subscription| subscription.patterns.iter().map(|pattern| pattern.url.clone())).collect();
+        page.intercept_response_patterns = self.subscriptions.iter()
+            .filter(|subscription| subscription.page_id == page.id)
+            .flat_map(|subscription| subscription.patterns.iter()
+                .filter(|pattern| pattern.response).map(|pattern| pattern.url.clone())).collect();
         page.enable_intercept(!page.intercept_block_patterns.is_empty());
     }
 
@@ -124,16 +137,17 @@ pub async fn handle(
                 .cloned().ok_or("No page")?;
             let patterns = params.get("patterns").and_then(Value::as_array)
                 .filter(|patterns| !patterns.is_empty())
-                .map(|patterns| patterns.iter().map(|pattern| (
-                    pattern.get("urlPattern").and_then(Value::as_str).unwrap_or("*").to_string(),
-                    pattern.get("resourceType").and_then(Value::as_str).map(str::to_string),
-                )).collect()).unwrap_or_else(|| vec![("*".to_string(), None)]);
+                .map(|patterns| patterns.iter().map(|pattern| FetchPattern {
+                    url: pattern.get("urlPattern").and_then(Value::as_str).unwrap_or("*").to_string(),
+                    resource_type: pattern.get("resourceType").and_then(Value::as_str).map(str::to_string),
+                    response: pattern.get("requestStage").and_then(Value::as_str) == Some("Response"),
+                }).collect()).unwrap_or_else(|| vec![FetchPattern { url: "*".to_string(), resource_type: None, response: false }]);
             ctx.fetch_intercept.configured = true;
             ctx.fetch_intercept.remove_session(session_id);
             ctx.fetch_intercept.subscriptions.push(FetchSubscription { page_id: page_id.clone(), session_id: session_id.clone(), patterns });
             ctx.fetch_intercept.enabled = true;
             ctx.fetch_intercept.patterns = ctx.fetch_intercept.subscriptions.iter().flat_map(|subscription|
-                subscription.patterns.iter().map(|(pattern, _)| pattern.clone())).collect();
+                subscription.patterns.iter().map(|pattern| pattern.url.clone())).collect();
             if let Some(page) = ctx.pages.iter_mut().find(|page| page.id == page_id) {
                 if let Some(tx) = &ctx.intercept_tx { page.set_intercept_tx(tx.clone()); }
                 ctx.fetch_intercept.sync_page(page);

@@ -67,6 +67,14 @@ await page.route('**/*', route => {
 });
 ```
 
+## Rewrite a finished response
+
+`Fetch.enable` patterns with `requestStage: "Response"` pause ES module scripts
+again after they are downloaded. The event carries `responseStatusCode` and
+`responseHeaders`; read the body with `Fetch.getResponseBody`, then answer with
+`Fetch.fulfillRequest` or `Fetch.continueRequest`. Other resource types pause
+only at the Request stage.
+
 ## Return a fake response
 
 ```js

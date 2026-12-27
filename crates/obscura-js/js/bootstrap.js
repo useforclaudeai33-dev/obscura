@@ -19058,8 +19058,9 @@ const _canvasOperations = {
       return this._ctx;
     }
     if (type === 'webgl' || type === 'experimental-webgl') {
-      if (this._ctx) return this._ctx instanceof _Canvas2D ? null : this._ctx;
-      if (typeof __obscuraCreateWebGL === 'function') {
+      const discarding = _webglState.has(this._ctx);
+      if (this._ctx && !discarding) return this._ctx instanceof _Canvas2D ? null : this._ctx;
+      if (!discarding && typeof __obscuraCreateWebGL === 'function') {
         const context = __obscuraCreateWebGL(this, options);
         if (context) this._ctx = context;
         return context;

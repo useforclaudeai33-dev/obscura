@@ -1793,6 +1793,12 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().intercept_url_patterns = patterns;
     }
 
+    /// `Fetch.enable` URL patterns with `requestStage: "Response"`. Module
+    /// scripts matching them pause again once their response arrives.
+    pub fn set_intercept_response_patterns(&self, patterns: Vec<String>) {
+        self.state.borrow_mut().intercept_response_patterns = patterns;
+    }
+
     /// `Fetch.enable` URL patterns of the owning page. Renderer resource
     /// loads honour them like the page's own subresource fetches do.
     #[cfg(feature = "render")]

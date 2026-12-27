@@ -1546,7 +1546,7 @@ async fn cdp_processor(
                         };
                         if let Some(session) = removed { release_fetch_session(&session, &cdp_msg.reply_tx, &mut intercepted_paused); }
                         (is_navigate_method(command),
-                            matches!(command.method.as_str(), "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest"),
+                            matches!(command.method.as_str(), "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest" | "Fetch.getResponseBody"),
                             capture_needs_interception_pump(command, &ctx).then(|| command.session_id.clone()))
                     } else { (false, false, None) }
                 };
@@ -1609,6 +1609,8 @@ async fn cdp_processor(
 }
 
 struct PausedIntercept {
+    /// Present while a response is held at the Response stage.
+    response: Option<obscura_js::ops::InterceptedResponse>,
     resolver: tokio::sync::oneshot::Sender<obscura_js::ops::InterceptResolution>,
     main_document: bool,
     route: Option<FetchRoute>,
@@ -1639,11 +1641,17 @@ fn advance_fetch_intercept(
     if let Some(session_id) = route.remaining.pop_front() {
         route.session_id = session_id;
         let request_id = format!("{}:{}:fetch:{}", route.page_id, route.network_id, route.session_id.as_deref().unwrap_or(""));
-        let _ = reply_tx.send(json!({
+        let mut event = json!({
             "method": "Fetch.requestPaused", "sessionId": route.session_id,
             "params": {"requestId": request_id, "networkId": route.network_id, "request": route.request,
                 "frameId": route.frame_id, "resourceType": route.resource_type},
-        }).to_string());
+        });
+        if let Some(response) = &paused.response {
+            event["params"]["responseStatusCode"] = json!(response.status);
+            event["params"]["responseHeaders"] = response.headers.iter().flat_map(|(name, value)|
+                value.split('\n').map(move |value| json!({"name": name, "value": value}))).collect();
+        }
+        let _ = reply_tx.send(event.to_string());
         intercepted_paused.insert(request_id, paused);
     } else {
         let route = paused.route.take().unwrap();
@@ -1701,7 +1709,8 @@ fn emit_intercepted_request(
     let observers = route.as_ref().map_or_else(Vec::new, |(_, session_id)| {
         crate::domains::page::network_observer_sessions(ctx, &intercepted.page_id, session_id)
     });
-    let subscribers = ctx.fetch_intercept.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type);
+    let subscribers = ctx.fetch_intercept.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type,
+        intercepted.response.is_some());
     emit_routed_intercepted_request(intercepted, route, loader.as_deref(), &observers, subscribers, reply_tx, intercepted_paused);
 }
 
@@ -1736,6 +1745,19 @@ fn emit_routed_intercepted_request(
         "initialPriority": "High",
         "referrerPolicy": "strict-origin-when-cross-origin",
     });
+    // The request itself was announced when it paused at the Request stage.
+    if intercepted.response.is_some() {
+        advance_fetch_intercept(PausedIntercept {
+            response: intercepted.response, resolver: intercepted.resolver, main_document: false,
+            route: Some(FetchRoute {
+                page_id: intercepted.page_id, network_id: intercepted.request_id,
+                frame_id: frame_id.to_string(), resource_type: intercepted.resource_type, request,
+                session_id: None, remaining: subscribers.unwrap_or_default().into(), network_session: session_id,
+                observers: observers.to_vec(), url: None, method: None, headers: None, body: None,
+            }),
+        }, reply_tx, intercepted_paused);
+        return;
+    }
     let request_will_be_sent = json!({
         "method": "Network.requestWillBeSent",
         "params": {
@@ -1760,7 +1782,7 @@ fn emit_routed_intercepted_request(
 
     if let Some(subscribers) = subscribers {
         let paused = PausedIntercept {
-            resolver: intercepted.resolver, main_document: loader.is_some(),
+            response: None, resolver: intercepted.resolver, main_document: loader.is_some(),
             route: Some(FetchRoute {
                 page_id: intercepted.page_id, network_id: intercepted.request_id,
                 frame_id: frame_id.to_string(), resource_type: intercepted.resource_type, request,
@@ -1784,7 +1806,7 @@ fn emit_routed_intercepted_request(
         "sessionId": session_id,
     });
     let _ = reply_tx.send(request_paused.to_string());
-    intercepted_paused.insert(intercepted.request_id, PausedIntercept {resolver: intercepted.resolver, main_document: loader.is_some(), route: None});
+    intercepted_paused.insert(intercepted.request_id, PausedIntercept {response: None, resolver: intercepted.resolver, main_document: loader.is_some(), route: None});
 }
 
 async fn pump_live_page_event_loop(
@@ -1992,6 +2014,16 @@ fn handle_fetch_resolution(
 ) -> bool {
     if let Ok(req) = serde_json::from_str::<CdpRequest>(text) {
         let method = req.method.as_str();
+        if method == "Fetch.getResponseBody" {
+            let paused = req.params.get("requestId").and_then(|id| id.as_str())
+                .and_then(|id| intercepted_paused.get(id))
+                .filter(|paused| paused.route.as_ref().is_none_or(|route| route.session_id == req.session_id));
+            let Some(response) = paused.and_then(|paused| paused.response.as_ref()) else { return false; };
+            let reply = crate::types::CdpResponse::success(req.id,
+                json!({"body": BASE64.encode(&response.body), "base64Encoded": true}), req.session_id);
+            if let Ok(json) = serde_json::to_string(&reply) { let _ = reply_tx.send(json); }
+            return true;
+        }
         if !matches!(method, "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest") {
             return false;
         }
@@ -2401,7 +2433,11 @@ async fn process_with_interception(
                                 }
                             }
                         }
-                        if msg.text.contains("Fetch.continueRequest")
+                        if msg.text.contains("Fetch.getResponseBody")
+                            && handle_fetch_resolution(&msg.text, &msg.reply_tx, intercepted_paused)
+                        {
+                            // Answered from the paused response.
+                        } else if msg.text.contains("Fetch.continueRequest")
                             || msg.text.contains("Fetch.fulfillRequest")
                             || msg.text.contains("Fetch.failRequest")
                         {
@@ -2595,7 +2631,8 @@ async fn process_capture_with_interception(
                     if let Some(receiver) = intercept_rx.as_mut() { receiver.recv().await }
                     else { std::future::pending().await }
                 }, if has_intercept_rx => {
-                    let subscribers = subscriptions.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type);
+                    let subscribers = subscriptions.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type,
+        intercepted.response.is_some());
                     let route = routes.get(&intercepted.page_id);
                     emit_routed_intercepted_request(intercepted,
                         route.map(|(frame, session, _)| (frame.as_str(), session.clone())), None,
@@ -2970,7 +3007,7 @@ mod tests {
         ctx.sessions.insert("observer".into(), page.clone());
         ctx.sessions.insert("unrelated".into(), other);
         let (resolver, _resolution) = tokio::sync::oneshot::channel();
-        let intercepted = obscura_js::ops::InterceptedRequest {
+        let intercepted = obscura_js::ops::InterceptedRequest { response: None,
             request_id: "fetch-1".into(), page_id: page.clone(), url: "https://example.test/data".into(),
             method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
         };
@@ -3010,7 +3047,7 @@ mod tests {
         for (page, request_id, expected_loader) in [(&navigating, navigation_id.as_str(), navigation_id.as_str()),
             (&other, other_id.as_str(), ""), (&navigating, "fetch-iframe", "")] {
             let (resolver, _resolution) = tokio::sync::oneshot::channel();
-            let intercepted = obscura_js::ops::InterceptedRequest {
+            let intercepted = obscura_js::ops::InterceptedRequest { response: None,
                 request_id: request_id.into(), page_id: page.clone(), url: "http://example.test/".into(),
                 method: "GET".into(), headers: Default::default(), resource_type: "Document".into(), resolver,
             };
@@ -3044,7 +3081,7 @@ mod tests {
         let (resolver, mut resolution) = tokio::sync::oneshot::channel();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut paused = HashMap::new();
-        super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+        super::emit_intercepted_request(obscura_js::ops::InterceptedRequest { response: None,
             request_id: "fetch-guard".into(), page_id: page.clone(), url: "https://example.test/script.js".into(),
             method: "GET".into(), headers: Default::default(), resource_type: "Script".into(), resolver,
         }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
@@ -3081,7 +3118,7 @@ mod tests {
         let (resolver, mut resolution) = tokio::sync::oneshot::channel();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut paused = HashMap::new();
-        super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+        super::emit_intercepted_request(obscura_js::ops::InterceptedRequest { response: None,
             request_id: "fetch-overrides".into(), page_id: page.clone(), url: "https://example.test/original".into(),
             method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
         }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
@@ -3142,7 +3179,7 @@ mod tests {
             ("3", "https://example.test/image.png", "Image", None),
         ] {
             let (resolver, mut resolution) = tokio::sync::oneshot::channel();
-            super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+            super::emit_intercepted_request(obscura_js::ops::InterceptedRequest { response: None,
                 request_id: id.into(), page_id: page.clone(), url: url.into(), method: "GET".into(),
                 headers: Default::default(), resource_type: kind.into(), resolver,
             }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
@@ -4604,6 +4641,52 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn intercept_response_stage_offers_the_body_and_takes_a_replacement() {
+        use serde_json::Value;
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page = ctx.create_page();
+        ctx.sessions.insert("driver".into(), page.clone());
+        crate::domains::fetch::handle("enable", &json!({"patterns": [
+            {"urlPattern": "*main-*.js*", "resourceType": "Script", "requestStage": "Response"},
+        ]}), &mut ctx, &Some("driver".into())).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut paused = HashMap::new();
+        let pause = |response: Option<obscura_js::ops::InterceptedResponse>,
+            paused: &mut HashMap<String, super::PausedIntercept>| {
+            let (resolver, resolution) = tokio::sync::oneshot::channel();
+            super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+                response, request_id: "module-1".into(), page_id: page.clone(),
+                url: "https://example.test/main-1.js".into(), method: "GET".into(),
+                headers: Default::default(), resource_type: "Script".into(), resolver,
+            }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, paused);
+            resolution
+        };
+        // Nobody asked for the Request stage, so the request goes straight on.
+        assert!(matches!(pause(None, &mut paused).try_recv(),
+            Ok(obscura_js::ops::InterceptResolution::Continue { .. })));
+        assert!(paused.is_empty());
+        while let Ok(text) = rx.try_recv() { assert!(!text.contains("Fetch.requestPaused")); }
+
+        let mut resolution = pause(Some(obscura_js::ops::InterceptedResponse {
+            status: 200, headers: [("etag".to_string(), "one".to_string())].into(), body: vec![0, 255],
+        }), &mut paused);
+        let event: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(event["method"], "Fetch.requestPaused", "the request is not announced twice");
+        assert_eq!(event["params"]["responseStatusCode"], 200);
+        assert_eq!(event["params"]["responseHeaders"], json!([{"name": "etag", "value": "one"}]));
+        let request_id = event["params"]["requestId"].clone();
+        assert!(handle_fetch_resolution(&json!({"id": 1, "method": "Fetch.getResponseBody",
+            "sessionId": "driver", "params": {"requestId": request_id}}).to_string(), &tx, &mut paused));
+        let body: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(body["result"], json!({"body": "AP8=", "base64Encoded": true}));
+        assert!(handle_fetch_resolution(&json!({"id": 2, "method": "Fetch.fulfillRequest",
+            "sessionId": "driver", "params": {"requestId": request_id, "responseCode": 200, "body": "b2s="}}).to_string(),
+            &tx, &mut paused));
+        assert!(matches!(resolution.try_recv(),
+            Ok(obscura_js::ops::InterceptResolution::Fulfill { body_base64, .. }) if body_base64 == "b2s="));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn intercepted_requests_keep_their_page_and_unique_identity() {
         use serde_json::Value;
         use std::time::Duration;
@@ -4798,7 +4881,7 @@ mod tests {
             tokio::time::pause();
             let started = tokio::time::Instant::now();
             let (resolution_tx, resolution_rx) = tokio::sync::oneshot::channel();
-            intercept_tx.send(InterceptedRequest {
+            intercept_tx.send(InterceptedRequest { response: None,
                 page_id: page_id.clone(),
                 request_id: "pending-test".into(), url: format!("http://{address}/pending"),
                 method: "GET".into(), headers: HashMap::new(), resource_type: "Fetch".into(),
@@ -5188,7 +5271,7 @@ mod tests {
     #[test]
     fn fetch_resolution_is_handled_once_by_the_outer_processor() {
         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
-        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {response: None, resolver: resolution_tx, main_document: false, route: None})]);
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         assert!(!handle_fetch_resolution(
             r#"{"id":16,"method":"Network.getResponseBody","params":{"requestId":"request-1"}}"#,
@@ -5211,7 +5294,7 @@ mod tests {
         assert!(reply_rx.try_recv().is_err(), "must not emit a duplicate response");
 
         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
-        paused.insert("request-2".into(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None});
+        paused.insert("request-2".into(), super::PausedIntercept {response: None, resolver: resolution_tx, main_document: false, route: None});
         assert!(handle_fetch_resolution(
             r#"{"id":18,"method":"Fetch.failRequest","sessionId":"page-session","params":{"requestId":"request-2","errorReason":"Aborted"}}"#,
             &reply_tx, &mut paused,
@@ -5341,7 +5424,7 @@ mod tests {
     #[test]
     fn continue_request_decodes_a_base64_post_data() {
         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
-        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {response: None, resolver: resolution_tx, main_document: false, route: None})]);
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
         // base64 of {"a":1}
@@ -5367,7 +5450,7 @@ mod tests {
     #[test]
     fn continue_request_keeps_a_non_utf8_post_data_intact() {
         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
-        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {response: None, resolver: resolution_tx, main_document: false, route: None})]);
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
         // base64 of the three bytes 00 FF FE, which are not valid UTF-8
@@ -5393,7 +5476,7 @@ mod tests {
     #[test]
     fn continue_request_rejects_post_data_that_is_not_base64_without_wedging_it() {
         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
-        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {response: None, resolver: resolution_tx, main_document: false, route: None})]);
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
         assert!(handle_fetch_resolution(
@@ -5439,7 +5522,7 @@ mod tests {
     #[test]
     fn fulfill_request_preserves_repeated_set_cookie_headers() {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut paused = HashMap::from([("document-1".into(), super::PausedIntercept { resolver: tx, main_document: true, route: None })]);
+        let mut paused = HashMap::from([("document-1".into(), super::PausedIntercept {response: None, resolver: tx, main_document: true, route: None })]);
         let (reply_tx, _) = tokio::sync::mpsc::unbounded_channel();
         assert!(handle_fetch_resolution(r#"{"id":1,"method":"Fetch.fulfillRequest","params":{"requestId":"document-1","responseCode":200,"responseHeaders":[{"name":"Set-Cookie","value":"first=1; Path=/"},{"name":"Set-Cookie","value":"second=2; Path=/"},{"name":"set-cookie","value":"third=3; Path=/"},{"name":"Content-Type","value":"text/html"}]}}"#,
             &reply_tx, &mut paused));
@@ -5453,7 +5536,7 @@ mod tests {
     #[test]
     fn fulfill_request_rejects_a_body_that_is_not_base64() {
         let (resolution_tx, _resolution_rx) = tokio::sync::oneshot::channel();
-        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {response: None, resolver: resolution_tx, main_document: false, route: None})]);
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
         assert!(handle_fetch_resolution(
@@ -5478,7 +5561,7 @@ mod tests {
     fn continue_request_rejects_invalid_binary_values_and_allows_retry() {
         for value in [json!(null), json!(42), json!("AA="), json!("AB=="), json!("====")] {
             let (tx, mut rx) = tokio::sync::oneshot::channel();
-            let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept { resolver: tx, main_document: false, route: None })]);
+            let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {response: None, resolver: tx, main_document: false, route: None })]);
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
             let command = json!({"id": 1, "method": "Fetch.continueRequest",
                 "params": {"requestId": "request-1", "postData": value}}).to_string();
@@ -5501,7 +5584,7 @@ mod tests {
     #[test]
     fn continue_request_without_post_data_leaves_the_body_alone() {
         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
-        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+        let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {response: None, resolver: resolution_tx, main_document: false, route: None})]);
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
         assert!(handle_fetch_resolution(
