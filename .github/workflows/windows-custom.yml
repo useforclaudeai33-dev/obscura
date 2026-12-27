@@ -28,7 +28,19 @@ jobs:
       - name: Interception regressions
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
-        run: cargo test -p obscura-browser --no-default-features --lib interception
+          CARGO_TERM_COLOR: never
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          cargo test -p obscura-browser --no-default-features --lib interception 2>&1 | tee test.log || status=$?
+          # Job logs need a login; annotations do not. Surface what failed.
+          if [ "$status" != 0 ]; then
+            text="$(grep -E -A14 '^error|^failures:|panicked at|^test .*FAILED|^test result' test.log | head -c 6000 || true)"
+            text="${text//'%'/'%25'}"; text="${text//$'\r'/}"; text="${text//$'\n'/'%0A'}"
+            echo "::error title=Test failure::$text"
+          fi
+          exit "$status"
 
   build:
     runs-on: windows-latest
