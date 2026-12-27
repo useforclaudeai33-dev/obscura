@@ -637,7 +637,24 @@ fn effective_v8_flags(user: Option<&str>) -> String {
 
 const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
 
+/// Windows wakes sleeping threads on a 15.6 ms tick by default, which turns a
+/// 16 ms frame into a 31 ms one. Browsers ask for a 1 ms tick while they run;
+/// Windows drops the request when the process exits.
+#[cfg(windows)]
+fn request_fine_timers() {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(period_ms: u32) -> u32;
+    }
+    // SAFETY: a plain Win32 call which takes no pointers.
+    unsafe { timeBeginPeriod(1) };
+}
+
+#[cfg(not(windows))]
+fn request_fine_timers() {}
+
 fn main() -> anyhow::Result<()> {
+    request_fine_timers();
     std::thread::Builder::new()
         .name("obscura-main".to_string())
         // V8 derives its stack guard from the current native thread. Deep but

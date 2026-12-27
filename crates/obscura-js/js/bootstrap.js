@@ -1241,6 +1241,22 @@ globalThis.clearInterval = (id) => {
 // alias eventually used Promise.resolve(), so a normal animation loop formed
 // an unbounded microtask chain and pinned V8 until the watchdog terminated it.
 const _RAF_FRAME_DELAY_MS = 16;
+const _FRAME_INTERVAL_MS = 1000 / 60;
+let _nextFrameAt = 0;
+
+// Frames land on a steady 60 Hz grid, as they do on a display. Waiting a fixed
+// delay after each batch would add the batch's own running time to every
+// frame. A page that was idle starts a new grid one frame from now.
+function _nextFrameDelay() {
+  const now = _performanceNow();
+  const late = now - _nextFrameAt;
+  if (late >= 100) {
+    _nextFrameAt = now + _RAF_FRAME_DELAY_MS;
+  } else {
+    _nextFrameAt += _FRAME_INTERVAL_MS * Math.max(1, Math.floor(late / _FRAME_INTERVAL_MS) + 1);
+  }
+  return Math.max(1, Math.round(_nextFrameAt - now));
+}
 let _rafPending = new Map();
 let _rafCurrentBatch = null;
 let _rafFrameScheduled = false;
@@ -1267,7 +1283,7 @@ function _scheduleRenderingOpportunity() {
   if (_renderOpportunityScheduled || _renderOpportunityRunning
       || !_renderOpportunityHasWork()) return;
   _renderOpportunityScheduled = true;
-  _scheduleAfter(_RAF_FRAME_DELAY_MS, _runRenderingOpportunity);
+  _scheduleAfter(_nextFrameDelay(), _runRenderingOpportunity);
 }
 
 function _runRenderingOpportunity() {
