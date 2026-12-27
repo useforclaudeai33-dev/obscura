@@ -7004,6 +7004,23 @@ mod tests {
     }
 
     #[test]
+    fn element_measured_cells_stay_apart_without_layout() {
+        let markup = "<button></button>".repeat(400);
+        let mut rt = setup_runtime(&format!("<main>{markup}</main>"));
+        assert_eq!(rt.evaluate(r#"(() => {
+            const all = [...document.querySelectorAll('button')];
+            // Far enough apart in the document to prefer the same cells.
+            const some = [...all.slice(0, 20), ...all.slice(270, 300)];
+            const at = button => { const r = button.getBoundingClientRect(); return [r.x + 50, r.y + 10]; };
+            const points = some.map(at);
+            // Every other element was measured in between, and each still answers for itself.
+            return [new Set(points.map(String)).size === some.length,
+                some.every((button, i) => document.elementFromPoint(...points[i]) === button),
+                some.every((button, i) => String(at(button)) === String(points[i]))];
+        })()"#).unwrap(), serde_json::json!([true, true, true]));
+    }
+
+    #[test]
     fn page_script_cannot_reach_deno_core_or_bootstrap_handoff() {
         let mut rt = setup_runtime("<html><body><p id='value'>safe</p></body></html>");
         rt.evaluate("delete globalThis.__obscura_test_ops").unwrap();

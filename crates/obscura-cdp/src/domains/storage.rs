@@ -21,6 +21,47 @@ fn cookie_jar_for(
     }
 }
 
+/// The `DOMStorage` domain over the context's `localStorage`. Values are read
+/// from the browser side, without running script in the page.
+pub fn handle_dom_storage(
+    method: &str,
+    params: &Value,
+    ctx: &CdpContext,
+    session_id: &Option<String>,
+) -> Result<Value, String> {
+    if matches!(method, "enable" | "disable") { return Ok(json!({})); }
+    let id = params.get("storageId").ok_or("storageId required")?;
+    if id.get("isLocalStorage").and_then(Value::as_bool) != Some(true) {
+        return Err("Only localStorage is supported".to_string());
+    }
+    let origin = id.get("securityOrigin").or_else(|| id.get("storageKey"))
+        .and_then(Value::as_str).and_then(|origin| url::Url::parse(origin).ok())
+        .map(|url| url.origin()).filter(|origin| origin.is_tuple())
+        .ok_or("Invalid storage origin")?.ascii_serialization();
+    let store = match session_id {
+        Some(_) => &ctx.get_session_page(session_id).ok_or("No page for session")?.context.local_storage,
+        None => &ctx.default_context.local_storage,
+    };
+    let text = |name: &str| params.get(name).and_then(Value::as_str)
+        .map(str::to_string).ok_or_else(|| format!("{name} required"));
+    match method {
+        "getDOMStorageItems" => Ok(json!({ "entries": store.snapshot(&origin) })),
+        "setDOMStorageItem" => {
+            if store.set(&origin, text("key")?, text("value")?) { Ok(json!({})) }
+            else { Err("Storage quota exceeded".to_string()) }
+        }
+        "removeDOMStorageItem" => {
+            store.remove(&origin, &text("key")?);
+            Ok(json!({}))
+        }
+        "clear" => {
+            for (key, _) in store.snapshot(&origin) { store.remove(&origin, &key); }
+            Ok(json!({}))
+        }
+        _ => Err(format!("Unknown DOMStorage method: {method}")),
+    }
+}
+
 pub async fn handle(
     method: &str,
     params: &Value,
@@ -110,6 +151,28 @@ mod tests {
         let default = ctx.default_context.cookie_jar.get_all_cookies();
         assert_eq!(default.len(), 1);
         assert_eq!(default[0].value, "default");
+    }
+
+    #[test]
+    fn dom_storage_reads_and_writes_local_storage() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        ctx.sessions.insert("driver".into(), page);
+        let session = Some("driver".to_string());
+        let by_origin = json!({"securityOrigin": "https://example.test", "isLocalStorage": true});
+        let by_key = json!({"storageKey": "https://example.test/", "isLocalStorage": true});
+        handle_dom_storage("setDOMStorageItem",
+            &json!({"storageId": by_origin, "key": "k", "value": "v"}), &ctx, &session).unwrap();
+        let read = |id: &Value| handle_dom_storage("getDOMStorageItems",
+            &json!({"storageId": id}), &ctx, &session).unwrap();
+        assert_eq!(read(&by_key), json!({"entries": [["k", "v"]]}));
+        assert_eq!(read(&json!({"securityOrigin": "https://other.test", "isLocalStorage": true})),
+            json!({"entries": []}));
+        handle_dom_storage("removeDOMStorageItem",
+            &json!({"storageId": by_key, "key": "k"}), &ctx, &session).unwrap();
+        assert_eq!(read(&by_origin), json!({"entries": []}));
+        assert!(handle_dom_storage("getDOMStorageItems",
+            &json!({"storageId": {"securityOrigin": "data:,x", "isLocalStorage": true}}), &ctx, &session).is_err());
     }
 
     #[tokio::test]

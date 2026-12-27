@@ -6331,12 +6331,15 @@ class Element extends Node {
     // No layout engine (default build): synthesize a deterministic position
     // from the node id so Playwright's actionability polling still gets a
     // stable, distinct rect for hit-testing (issue #45).
-    // Every nid maps to a unique cell in a 12-column grid for a 1280x720 viewport.
+    // Every nid prefers one cell in a 12-column grid for a 1280x720 viewport;
+    // an element measured while that cell is taken gets the next free one.
     const VW = 1280, VH = 720, COLS = 12, CW = 100, CH = 20, GX = 110, GY = 30;
     const rowsPerScreen = Math.max(1, Math.floor((VH - 10) / GY));
-    const cell = this._nid | 0;
-    const col = ((cell * 7) | 0) % COLS;
-    const row = (((cell * 13) | 0) >> 0) % rowsPerScreen;
+    const nid = this._nid | 0;
+    const cell = _syntheticCell(this,
+      ((nid * 13) | 0) % rowsPerScreen * COLS + ((nid * 7) | 0) % COLS, rowsPerScreen * COLS);
+    const col = cell % COLS;
+    const row = (cell - col) / COLS;
     const x = 10 + col * GX;
     const y = 10 + row * GY;
     return {
@@ -8942,7 +8945,7 @@ globalThis.navigator = {
     },
     toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
   },
-  serviceWorker: { ready: new Promise(() => {}), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
+  serviceWorker: { ready: new Promise(() => {}), register(){return Promise.reject(new TypeError('Failed to register a ServiceWorker: service workers are not supported'));}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
     enumerateDevices() {
       return Promise.resolve([
@@ -21790,7 +21793,7 @@ if (typeof SharedWorker === 'undefined') {
   };
 }
 if (typeof ServiceWorkerContainer === 'undefined') {
-  globalThis.ServiceWorkerContainer = class { register(){return Promise.resolve();} getRegistrations(){return Promise.resolve([]);} };
+  globalThis.ServiceWorkerContainer = class { register(){return Promise.reject(new TypeError('Failed to register a ServiceWorker: service workers are not supported'));} getRegistrations(){return Promise.resolve([]);} };
 }
 
 if (typeof URLPattern === 'undefined') {
@@ -21876,6 +21879,28 @@ function _rememberMeasured(element) {
   _measured.delete(element._nid);
   _measured.set(element._nid, new WeakRef(element));
   if (_measured.size > 512) _measured.delete(_measured.keys().next().value);
+}
+const _cells = new Map();
+const _cellOwners = new Map();
+function _syntheticCell(element, preferred, count) {
+  const nid = element._nid;
+  const held = _cells.get(nid);
+  const owner = held === undefined ? undefined : _cellOwners.get(held);
+  if (owner && owner.nid === nid) return held;
+  if (!_measuring || !element.isConnected) return preferred;
+  for (let step = 0; step < 32; step++) {
+    const cell = (preferred + step) % count;
+    const taken = _cellOwners.get(cell);
+    if (taken) {
+      const other = taken.element.deref();
+      if (other && other.isConnected) continue;
+      _cells.delete(taken.nid);
+    }
+    _cells.set(nid, cell);
+    _cellOwners.set(cell, { nid, element: new WeakRef(element) });
+    return cell;
+  }
+  return preferred;
 }
 function _lastMeasuredAt(root, x, y) {
   let found = null;

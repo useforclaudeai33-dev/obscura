@@ -942,6 +942,7 @@ pub(crate) async fn dispatch_with_deferred(
         "IO" => domains::io::handle(method, &req.params, ctx).await,
         "Input" => domains::input::handle(method, &req.params, ctx, &req.session_id).await,
         "Emulation" => domains::emulation::handle(method, &req.params, ctx, &req.session_id).await,
+        "DOMStorage" => domains::storage::handle_dom_storage(method, &req.params, ctx, &req.session_id),
         "Storage" => domains::storage::handle(method, &req.params, ctx, &req.session_id).await,
         "LP" => domains::lp::handle(method, &req.params, ctx, &req.session_id).await,
         "Accessibility" => {
