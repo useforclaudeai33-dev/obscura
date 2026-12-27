@@ -6562,6 +6562,7 @@ mod tests {
         let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
         let source = include_str!("../js/bootstrap.js")
             .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
+            .replace("/* DISCARDING_WEBGL */", include_str!("../js/webgl_discard.js"))
             .replace("/* NATIVE_WEBGL */", &native_webgl);
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
@@ -6933,6 +6934,67 @@ mod tests {
                 Function.prototype.toString.call(AudioContext).includes('[native code]')];
         })()"#).unwrap(), serde_json::json!([true, true, true, true, 0.5, true, true, "running",
             "InvalidStateError", "Illegal constructor", true]));
+    }
+
+    #[test]
+    #[cfg(not(feature = "render"))]
+    fn webgl_needs_opting_in_without_a_renderer() {
+        std::env::remove_var("OBSCURA_WEBGL");
+        let mut rt = setup_runtime("<canvas></canvas>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const canvas = document.querySelector('canvas');
+            return [canvas.getContext('webgl2'), canvas.getContext('webgl'), typeof WebGL2RenderingContext];
+        })()"#).unwrap(), serde_json::json!([null, null, "function"]));
+    }
+
+    #[test]
+    #[cfg(not(feature = "render"))]
+    fn webgl_contexts_can_discard_their_drawing() {
+        // nextest runs each test in its own process.
+        std::env::set_var("OBSCURA_WEBGL", "discard");
+        let mut rt = setup_runtime("<canvas width='640' height='480'></canvas>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const canvas = document.querySelector('canvas');
+            const gl = canvas.getContext('webgl2', {alpha: false});
+            const program = gl.createProgram(), shader = gl.createShader(gl.VERTEX_SHADER);
+            gl.shaderSource(shader, 'void main() {}');
+            gl.compileShader(shader); gl.attachShader(program, shader); gl.linkProgram(program);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            let illegal = '';
+            try { new WebGL2RenderingContext(); } catch (error) { illegal = error.message; }
+            return [gl instanceof WebGL2RenderingContext, canvas.getContext('webgl2') === gl,
+                canvas.getContext('webgl'), canvas.getContext('2d'), gl.canvas === canvas,
+                gl.drawingBufferWidth, gl.getContextAttributes().alpha,
+                gl.getShaderParameter(shader, gl.COMPILE_STATUS), gl.getProgramParameter(program, gl.LINK_STATUS),
+                gl.getError(), gl.getParameter(gl.VENDOR), gl.getParameter(gl.RENDERER),
+                gl.getExtension('WEBGL_debug_renderer_info'), illegal,
+                document.createElement('canvas').getContext('webgl').getParameter(gl.VERSION),
+                Function.prototype.toString.call(gl.drawArrays).includes('[native code]')];
+        })()"#).unwrap(), serde_json::json!([true, true, null, null, true, 640, false, true, true, 0,
+            "WebKit", "WebKit WebGL", null, "Illegal constructor",
+            "WebGL 1.0 (OpenGL ES 2.0 Chromium)", true]));
+    }
+
+    #[test]
+    #[cfg(not(feature = "render"))]
+    fn element_measured_last_is_hit_without_layout() {
+        let markup = "<button></button>".repeat(2000);
+        let mut rt = setup_runtime(&format!("<main>{markup}</main>"));
+        assert_eq!(rt.evaluate(r#"(() => {
+            const buttons = [...document.querySelectorAll('button')];
+            const first = buttons[0].getBoundingClientRect();
+            const twin = buttons.slice(1).find(button => {
+                const rect = button.getBoundingClientRect();
+                return rect.x === first.x && rect.y === first.y;
+            });
+            const x = first.x + first.width / 2, y = first.y + first.height / 2;
+            const hit = () => document.elementFromPoint(x, y);
+            const out = [];
+            buttons[0].getBoundingClientRect(); out.push(hit() === buttons[0]);
+            twin.getBoundingClientRect(); out.push(hit() === twin, hit() === twin);
+            twin.remove(); out.push(hit() === buttons[0]);
+            return out;
+        })()"#).unwrap(), serde_json::json!([true, true, true, true]));
     }
 
     #[test]

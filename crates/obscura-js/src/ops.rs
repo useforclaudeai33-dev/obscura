@@ -4322,6 +4322,9 @@ fn op_identity_overrides() -> String {
     if let Some(memory) = overrides.device_memory {
         out.insert("deviceMemory".into(), serde_json::json!(memory));
     }
+    if overrides.discard_webgl {
+        out.insert("webgl".into(), serde_json::json!("discard"));
+    }
     serde_json::Value::Object(out).to_string()
 }
 

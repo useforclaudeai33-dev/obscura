@@ -277,6 +277,17 @@ a warning and are ignored.
 CDP emulation still overrides them. [Identities](Manage-identities.md) can save
 them as `languages`, `screen`, `hardware_concurrency` and `device_memory`.
 
+### `OBSCURA_WEBGL`
+
+`discard` gives builds without a renderer WebGL 1 and 2 contexts that accept
+every call and draw nothing, for applications that refuse to start without
+WebGL. Shaders always compile, read-backs are left untouched, and no GPU is
+described. The default, `off`, makes `getContext('webgl')` return `null`.
+
+```bash
+OBSCURA_WEBGL=discard obscura serve
+```
+
 ### `OBSCURA_IDENTITIES_DIR`
 
 Directory holding saved identities. Defaults to

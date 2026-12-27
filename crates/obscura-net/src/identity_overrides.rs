@@ -9,6 +9,7 @@ pub const LANGUAGES_ENV: &str = "OBSCURA_LANGUAGES";
 pub const SCREEN_ENV: &str = "OBSCURA_SCREEN";
 pub const HARDWARE_CONCURRENCY_ENV: &str = "OBSCURA_HARDWARE_CONCURRENCY";
 pub const DEVICE_MEMORY_ENV: &str = "OBSCURA_DEVICE_MEMORY";
+pub const WEBGL_ENV: &str = "OBSCURA_WEBGL";
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct IdentityOverrides {
@@ -16,6 +17,8 @@ pub struct IdentityOverrides {
     pub screen: Option<(u32, u32)>,
     pub hardware_concurrency: Option<u32>,
     pub device_memory: Option<f64>,
+    /// Create WebGL contexts that accept every call and draw nothing.
+    pub discard_webgl: bool,
 }
 
 /// The overrides in this process's environment, read once.
@@ -45,6 +48,7 @@ impl IdentityOverrides {
             screen: read(&lookup, SCREEN_ENV, parse_screen),
             hardware_concurrency: read(&lookup, HARDWARE_CONCURRENCY_ENV, parse_hardware_concurrency),
             device_memory: read(&lookup, DEVICE_MEMORY_ENV, parse_device_memory),
+            discard_webgl: read(&lookup, WEBGL_ENV, parse_webgl).unwrap_or_default(),
         }
     }
 
@@ -97,6 +101,14 @@ pub fn parse_device_memory(value: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("{value:?} is not one of 0.25, 0.5, 1, 2, 4, 8, 16, 32"))
 }
 
+pub fn parse_webgl(value: &str) -> Result<bool, String> {
+    match value.trim() {
+        "discard" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{value:?} is not discard or off")),
+    }
+}
+
 /// Chrome lowers the quality by 0.1 per language and stops at 0.1.
 fn accept_language(languages: &[String]) -> String {
     languages.iter().enumerate().map(|(index, tag)| match index {
@@ -122,7 +134,9 @@ mod tests {
             (SCREEN_ENV, "2560x1440"),
             (HARDWARE_CONCURRENCY_ENV, "12"),
             (DEVICE_MEMORY_ENV, "8"),
+            (WEBGL_ENV, "discard"),
         ]);
+        assert!(read.discard_webgl);
         assert_eq!(read.accept_language().as_deref(), Some("zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"));
         assert_eq!(read.locale(), "zh-TW");
         assert_eq!(read.screen, Some((2560, 1440)));
@@ -139,6 +153,7 @@ mod tests {
             (SCREEN_ENV, "1920"),
             (HARDWARE_CONCURRENCY_ENV, "0"),
             (DEVICE_MEMORY_ENV, "7"),
+            (WEBGL_ENV, "on"),
         ]), IdentityOverrides::default());
     }
 

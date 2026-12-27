@@ -45,7 +45,7 @@ jobs:
           bash scripts/ci/annotated_nextest.sh --lib --test dynamic_script_headers \
             --no-default-features --features obscura-cdp/stealth,obscura-js/stealth,obscura-net/stealth \
             -p obscura-dom -p obscura-js -p obscura-net -p obscura-cdp -p obscura-browser \
-            -E 'binary(dynamic_script_headers) | test(intercept) | test(websocket) | test(/stealth_(socket|secure|user_agent)|identity_overrides|window_named|window_members|payment_request|intl_locale|web_audio|link_href|late_runtime_internal/) | test(/detached|discarded|reattached|removed_nodes|markup_script|no_op_methods/)'
+            -E 'binary(dynamic_script_headers) | test(intercept) | test(websocket) | test(/stealth_(socket|secure|user_agent)|identity_overrides|webgl_|element_measured|window_named|window_members|payment_request|intl_locale|web_audio|link_href|late_runtime_internal/) | test(/detached|discarded|reattached|removed_nodes|markup_script|no_op_methods/)'
 
   # The same commands upstream CI uses for the no-render configuration.
   regression:

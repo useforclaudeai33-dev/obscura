@@ -6327,6 +6327,7 @@ class Element extends Node {
         toJSON() { return this; },
       };
     }
+    _rememberMeasured(this);
     // No layout engine (default build): synthesize a deterministic position
     // from the node id so Playwright's actionability polling still gets a
     // stable, distinct rect for hit-testing (issue #45).
@@ -9116,8 +9117,7 @@ globalThis.Notification = class Notification {
   constructor() {}
 };
 
-globalThis.WebGLRenderingContext = class WebGLRenderingContext {};
-globalThis.WebGL2RenderingContext = class WebGL2RenderingContext {};
+/* DISCARDING_WEBGL */
 
 let _screenOrientation = null;
 function _updateOrientation(screen) {
@@ -19065,6 +19065,13 @@ const _canvasOperations = {
         return context;
       }
     }
+    if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
+      const version = type === 'webgl2' ? 2 : 1;
+      if (this._ctx) return _webglState.get(this._ctx)?.version === version ? this._ctx : null;
+      const context = _createDiscardingWebGL(this, version, options);
+      if (context) this._ctx = context;
+      return context;
+    }
     return null;
   },
   toDataURL(type = 'image/png', quality = undefined) {
@@ -21858,6 +21865,29 @@ Object.defineProperty(globalThis, '__obscura_deepElementFromPoint', {
   },
 });
 
+// Without a layout engine many elements share one synthetic cell, so a point
+// alone cannot say which of them is meant. Code that clicks an element measures
+// it first; the element measured last at a point is the one hit there.
+const _measured = new Map();
+let _measuring = true;
+function _rememberMeasured(element) {
+  if (!_measuring) return;
+  _measured.delete(element._nid);
+  _measured.set(element._nid, new WeakRef(element));
+  if (_measured.size > 512) _measured.delete(_measured.keys().next().value);
+}
+function _lastMeasuredAt(root, x, y) {
+  let found = null;
+  for (const [nid, reference] of _measured) {
+    const element = reference.deref();
+    if (!element || !element.isConnected) { _measured.delete(nid); continue; }
+    if (element.getRootNode() !== root || element.style?.pointerEvents === 'none') continue;
+    const rect = Element.prototype.getBoundingClientRect.call(element);
+    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) found = element;
+  }
+  return found;
+}
+
 // Document.elementFromPoint / elementsFromPoint. Render builds use the retained
 // layout tree; no-render builds keep the synthetic-geometry fallback below.
 if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
@@ -21888,6 +21918,19 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
       // before renderer-backed hit testing was available.
       return this.body || this.documentElement || null;
     }
+    // Hit testing must not count as measuring, nor move the click target.
+    const clickTarget = globalThis.__obscura_click_target;
+    _measuring = false;
+    try {
+      const measured = _lastMeasuredAt(this, x, y);
+      if (measured) return measured;
+      return _syntheticElementFromPoint.call(this, x, y);
+    } finally {
+      _measuring = true;
+      globalThis.__obscura_click_target = clickTarget;
+    }
+  };
+  const _syntheticElementFromPoint = function(x, y) {
     var all = this.querySelectorAll('*');
     var best = null;
     for (var i = 0; i < all.length; i++) {
