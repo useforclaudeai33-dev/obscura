@@ -38,6 +38,17 @@ pub struct Identity {
     /// `lat,lon` (`OBSCURA_GEOLOCATION`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geolocation: Option<String>,
+    /// Comma-separated language tags (`OBSCURA_LANGUAGES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub languages: Option<String>,
+    /// `WIDTHxHEIGHT` (`OBSCURA_SCREEN`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_concurrency: Option<u32>,
+    /// GiB, as a browser rounds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_memory: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -58,6 +69,10 @@ pub struct Resolved {
     pub platform: Option<String>,
     pub timezone: Option<String>,
     pub geolocation: Option<String>,
+    pub languages: Option<String>,
+    pub screen: Option<String>,
+    pub hardware_concurrency: Option<u32>,
+    pub device_memory: Option<f64>,
     pub user_agent: Option<String>,
     pub stealth: bool,
     pub storage_dir: PathBuf,
@@ -107,6 +122,23 @@ impl Identity {
         if let Some(ref geo) = self.geolocation {
             parse_geolocation(geo)?;
         }
+        {
+            use obscura_net::identity_overrides as overrides;
+            let named = |field: &'static str| move |error: String| anyhow::anyhow!("{field}: {error}");
+            if let Some(ref languages) = self.languages {
+                overrides::parse_languages(languages).map_err(named("languages"))?;
+            }
+            if let Some(ref screen) = self.screen {
+                overrides::parse_screen(screen).map_err(named("screen"))?;
+            }
+            if let Some(count) = self.hardware_concurrency {
+                overrides::parse_hardware_concurrency(&count.to_string())
+                    .map_err(named("hardware_concurrency"))?;
+            }
+            if let Some(memory) = self.device_memory {
+                overrides::parse_device_memory(&memory.to_string()).map_err(named("device_memory"))?;
+            }
+        }
         if let Some(ref platform) = self.platform {
             platform.parse::<obscura_net::StealthPlatform>().map_err(anyhow::Error::msg)?;
         }
@@ -136,6 +168,10 @@ impl Identity {
             platform: self.platform.clone(),
             timezone: self.timezone.clone(),
             geolocation: self.geolocation.clone(),
+            languages: self.languages.clone(),
+            screen: self.screen.clone(),
+            hardware_concurrency: self.hardware_concurrency,
+            device_memory: self.device_memory,
             user_agent: self.user_agent.clone(),
             stealth: self.stealth,
             storage_dir,
@@ -398,6 +434,22 @@ mod tests {
         assert!(Identity { geolocation: Some("40.7,-74.0".into()), ..Default::default() }.validate().is_ok());
         assert!(Identity { geolocation: Some("40.7".into()), ..Default::default() }.validate().is_err());
         assert!(Identity { geolocation: Some("91,0".into()), ..Default::default() }.validate().is_err());
+    }
+
+    #[test]
+    fn machine_values_are_validated() {
+        let parse = |json: &str| serde_json::from_str::<Identity>(json).unwrap().validate();
+        assert!(parse(
+            r#"{"languages":"zh-TW,zh","screen":"1920x1080","hardware_concurrency":8,"device_memory":0.5}"#
+        ).is_ok());
+        for invalid in [
+            r#"{"languages":"zh_TW"}"#,
+            r#"{"screen":"1920"}"#,
+            r#"{"hardware_concurrency":0}"#,
+            r#"{"device_memory":7}"#,
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

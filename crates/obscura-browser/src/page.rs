@@ -2105,7 +2105,10 @@ impl Page {
     pub fn set_locale_override(&mut self, locale: Option<String>) {
         self.locale_override = locale.filter(|locale| !locale.is_empty());
         if let Some(js) = &mut self.js {
-            js.set_locale(self.locale_override.as_deref().unwrap_or("en-US"));
+            match &self.locale_override {
+                Some(locale) => js.set_locale(locale),
+                None => js.clear_locale(),
+            }
         }
     }
 

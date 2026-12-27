@@ -827,7 +827,7 @@ impl ObscuraJsRuntime {
             // locale the other surfaces claim (#734). This is process-global.
             // Set it under the first-creation lock, before parallel restorations.
             if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
-                deno_core::v8::icu::set_default_locale("en-US");
+                deno_core::v8::icu::set_default_locale(obscura_net::identity_overrides().locale());
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {
@@ -1814,6 +1814,14 @@ impl ObscuraJsRuntime {
                 "globalThis.__obscura_language = {};",
                 js_string_literal(locale)
             ),
+        );
+    }
+
+    /// Return to the configured languages, or en-US without any.
+    pub fn clear_locale(&mut self) {
+        let _ = self.execute_runtime_script(
+            "<clear-locale>",
+            "globalThis.__obscura_language = undefined;".to_string(),
         );
     }
 
@@ -11912,6 +11920,78 @@ mod tests {
             result,
             serde_json::json!([true, "{\"ready\":true}", true, 2, true, true, "undefined"])
         );
+    }
+
+    #[test]
+    fn window_named_access_is_inherited_and_can_be_shadowed() {
+        let mut rt = setup_runtime("<html><body><div id='panel'></div><div id='count'></div></body></html>");
+        let result = rt.evaluate(r#"
+            const own = name => Object.getOwnPropertyNames(window).includes(name);
+            const before = [own('panel'), 'panel' in window, window.panel === document.getElementById('panel')];
+            window.count = 3;
+            const shadowed = [own('count'), window.count, delete window.count,
+                window.count === document.getElementById('count')];
+            document.getElementById('count').remove();
+            return [before, shadowed, 'count' in window];
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!([[false, true, true], [true, 3, true, true], false]));
+    }
+
+    #[test]
+    fn window_members_have_their_platform_shape() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(r#"
+            const text = fn => Function.prototype.toString.call(fn);
+            const wrong = [];
+            for (const name of ['fetch', 'requestAnimationFrame', 'cancelAnimationFrame', 'createImageBitmap',
+                'addEventListener', 'removeEventListener', 'dispatchEvent', 'setTimeout', 'queueMicrotask']) {
+                if (window[name].name !== name || text(window[name]) !== 'function ' + name + '() { [native code] }') {
+                    wrong.push(name);
+                }
+            }
+            if (text(performance.now) !== 'function now() { [native code] }' || fetch.length !== 1) wrong.push('now/fetch');
+            for (const name of ['navigator', 'screen', 'performance', 'crypto', 'customElements', 'visualViewport',
+                'speechSynthesis', 'frameElement', 'innerWidth', 'outerHeight', 'screenX', 'scrollX', 'localStorage']) {
+                const get = Object.getOwnPropertyDescriptor(window, name).get;
+                if (!get || text(get) !== 'function get ' + name + '() { [native code] }') wrong.push(name);
+            }
+            const first = performance.now();
+            window.innerWidth = 777;
+            return [wrong, typeof first, performance.now() >= first, innerWidth, typeof NodeFilter,
+                NodeFilter.FILTER_REJECT, Object.keys(performance).includes('now')];
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!([[], "number", true, 777, "function", 2, false]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn payment_request_reports_no_supported_method() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate_for_cdp(r#"(async () => {
+            const total = {label: 'x', amount: {currency: 'USD', value: '1'}};
+            const request = new PaymentRequest([{supportedMethods: 'basic-card'}], {id: 'a', total});
+            let missing = '', shown = '';
+            try { new PaymentRequest([], {total}); } catch (error) { missing = error.name; }
+            try { await request.show(); } catch (error) { shown = error.name; }
+            return [request.id, await request.canMakePayment(), missing, shown];
+        })()"#, true, true).await.unwrap().value.unwrap();
+        assert_eq!(result, serde_json::json!(["a", false, "TypeError", "NotSupportedError"]));
+    }
+
+    #[test]
+    fn identity_overrides_reach_every_surface_of_the_page() {
+        // nextest runs each test in its own process.
+        for (key, value) in [("OBSCURA_LANGUAGES", "zh-TW,zh,en-US,en"), ("OBSCURA_SCREEN", "2560x1440"),
+            ("OBSCURA_HARDWARE_CONCURRENCY", "12"), ("OBSCURA_DEVICE_MEMORY", "8")] {
+            std::env::set_var(key, value);
+        }
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(r#"
+            return [navigator.language, navigator.languages.join(), navigator.languages === navigator.languages,
+                Intl.DateTimeFormat().resolvedOptions().locale, screen.width, screen.height,
+                navigator.hardwareConcurrency, navigator.deviceMemory];
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!(
+            ["zh-TW", "zh-TW,zh,en-US,en", true, "zh-TW", 2560, 1440, 12, 8]));
     }
 
     #[test]

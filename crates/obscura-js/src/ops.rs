@@ -4304,6 +4304,27 @@ fn op_fingerprint_seed() -> f64 {
     }).map_or(-1.0, f64::from)
 }
 
+/// The operator's identity overrides, as the object bootstrap.js reads.
+#[op2]
+#[string]
+fn op_identity_overrides() -> String {
+    let overrides = obscura_net::identity_overrides();
+    let mut out = serde_json::Map::new();
+    if let Some(languages) = &overrides.languages {
+        out.insert("languages".into(), serde_json::json!(languages));
+    }
+    if let Some((width, height)) = overrides.screen {
+        out.insert("screen".into(), serde_json::json!([width, height]));
+    }
+    if let Some(count) = overrides.hardware_concurrency {
+        out.insert("hardwareConcurrency".into(), serde_json::json!(count));
+    }
+    if let Some(memory) = overrides.device_memory {
+        out.insert("deviceMemory".into(), serde_json::json!(memory));
+    }
+    serde_json::Value::Object(out).to_string()
+}
+
 pub(crate) fn record_uncaught_exception(
     state: &mut ObscuraState,
     error: &deno_core::error::JsError,
@@ -5186,6 +5207,52 @@ fn script_referer(document: &url::Url, target: &url::Url, prior_site: &'static s
     }
 }
 
+/// Fetch metadata and `Referer` for a request made by `fetch()`, XHR or a
+/// beacon. The stealth transport's defaults describe a navigation, so without
+/// these such a request would claim to be one.
+fn scripted_request_headers(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+    mode: &str,
+) -> Vec<(&'static str, String)> {
+    let mode = match mode {
+        "no-cors" | "same-origin" => mode,
+        _ => "cors",
+    };
+    let mut headers = vec![
+        ("Accept", "*/*".to_string()),
+        ("Sec-Fetch-Dest", "empty".to_string()),
+        ("Sec-Fetch-Mode", mode.to_string()),
+        (
+            "Sec-Fetch-Site",
+            script_fetch_site(document, target, prior_site).to_string(),
+        ),
+    ];
+    if let Some(referer) = script_referer(document, target, prior_site) {
+        headers.push(("Referer", referer));
+    }
+    headers
+}
+
+/// The headers a browser derives for a request itself, by destination. Other
+/// destinations are left as they are.
+fn derived_request_headers(
+    resource_type: ResourceType,
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+    mode: &str,
+) -> Vec<(&'static str, String)> {
+    match resource_type {
+        ResourceType::Script => script_subresource_headers(document, target, prior_site),
+        ResourceType::Fetch | ResourceType::Xhr => {
+            scripted_request_headers(document, target, prior_site, mode)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The request headers a browser sends for a script subresource (issue #40):
 /// several CDNs answer HTTP 403 to a script request that carries no `Accept`,
 /// no `Referer` and no `Sec-Fetch-*` metadata. The `User-Agent` is not here:
@@ -5684,16 +5751,14 @@ async fn fetch_url_inner(
             req = req.header("Origin", &page_origin);
         }
 
-        // A script destination is fetched with the headers a browser sends for
-        // a script subresource (issue #40). Every other destination keeps
-        // sending exactly what it sent before, and a header the caller set
-        // explicitly always wins.
-        if resource_type == ResourceType::Script {
+        // Script subresources (issue #40), fetch() and XHR carry the headers a
+        // browser derives for them. A header the caller set explicitly wins.
+        {
             if let (Some(document), Ok(target)) =
                 (document_url.as_ref(), url::Url::parse(&current_url))
             {
                 for (name, value) in
-                    script_subresource_headers(document, &target, script_redirect_site)
+                    derived_request_headers(resource_type, document, &target, script_redirect_site, &mode)
                 {
                     if !current_headers
                         .keys()
@@ -6075,12 +6140,19 @@ async fn stealth_fetch_all(
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
         }
-        // A script destination is fetched with the headers a browser sends for
-        // a script subresource (issue #40); other destinations are untouched.
-        if resource_type == ResourceType::Script {
+        // As on the other transport: a header the caller set wins.
+        let priority = match resource_type {
+            ResourceType::Fetch | ResourceType::Xhr => Some("u=1, i"),
+            ResourceType::Script => Some("u=1"),
+            _ => None,
+        };
+        if let Some(priority) = priority {
+            req_headers.entry("priority".to_string()).or_insert_with(|| priority.to_string());
+        }
+        {
             if let Some(document) = document_url.as_ref() {
                 for (name, value) in
-                    script_subresource_headers(document, &parsed_current, script_redirect_site)
+                    derived_request_headers(resource_type, document, &parsed_current, script_redirect_site, &mode)
                 {
                     let key = name.to_ascii_lowercase();
                     if !req_headers.contains_key(&key) {
@@ -10098,6 +10170,7 @@ pub fn build_extension() -> Extension {
         op_cssom_stylesheet_clear(),
         op_runtime_events_enabled(),
         op_fingerprint_seed(),
+        op_identity_overrides(),
         op_console_msg(),
         op_report_browser_exception(),
         op_fetch_url(),

@@ -294,6 +294,18 @@ enum IdentityAction {
         /// navigator.geolocation coordinates as "lat,lon".
         #[arg(long, allow_hyphen_values = true)]
         geolocation: Option<String>,
+        /// Languages in order of preference, e.g. zh-TW,zh,en-US,en.
+        #[arg(long)]
+        languages: Option<String>,
+        /// Screen size in CSS pixels, e.g. 1920x1080.
+        #[arg(long)]
+        screen: Option<String>,
+        /// navigator.hardwareConcurrency.
+        #[arg(long)]
+        hardware_concurrency: Option<u32>,
+        /// navigator.deviceMemory in GiB: 0.25, 0.5, 1, 2, 4, 8, 16 or 32.
+        #[arg(long)]
+        device_memory: Option<f64>,
         /// Cookie and localStorage directory. Defaults to <identity>/storage.
         #[arg(long)]
         storage_dir: Option<std::path::PathBuf>,
@@ -409,6 +421,21 @@ fn apply_identity(args: &mut Args, id: identity::Resolved) {
         if let Some(seed) = id.fingerprint_seed {
             std::env::set_var("OBSCURA_FINGERPRINT_SEED", seed.to_string());
         }
+        {
+            use obscura_net::identity_overrides as overrides;
+            if let Some(ref languages) = id.languages {
+                std::env::set_var(overrides::LANGUAGES_ENV, languages);
+            }
+            if let Some(ref screen) = id.screen {
+                std::env::set_var(overrides::SCREEN_ENV, screen);
+            }
+            if let Some(count) = id.hardware_concurrency {
+                std::env::set_var(overrides::HARDWARE_CONCURRENCY_ENV, count.to_string());
+            }
+            if let Some(memory) = id.device_memory {
+                std::env::set_var(overrides::DEVICE_MEMORY_ENV, memory.to_string());
+            }
+        }
     }
     args.proxy = args.proxy.take().or(id.proxy);
     args.user_agent = args.user_agent.take().or(id.user_agent);
@@ -426,6 +453,10 @@ fn run_identity_command(action: IdentityAction, args: &Args) -> anyhow::Result<(
             fingerprint_seed,
             timezone,
             geolocation,
+            languages,
+            screen,
+            hardware_concurrency,
+            device_memory,
             storage_dir,
             force,
         } => {
@@ -436,6 +467,10 @@ fn run_identity_command(action: IdentityAction, args: &Args) -> anyhow::Result<(
                 platform: args.platform.clone(),
                 timezone,
                 geolocation,
+                languages,
+                screen,
+                hardware_concurrency,
+                device_memory,
                 user_agent: args.user_agent.clone(),
                 stealth: args.stealth,
                 storage_dir,
@@ -3740,6 +3775,10 @@ mod tests {
             platform: Some("macos".into()),
             timezone: None,
             geolocation: None,
+            languages: None,
+            screen: None,
+            hardware_concurrency: None,
+            device_memory: None,
             user_agent: Some("IdentityUA".into()),
             stealth: true,
             storage_dir: "/ids/bob/storage".into(),

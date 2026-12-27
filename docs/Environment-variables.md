@@ -261,6 +261,22 @@ other inputs. Reuse a seed only for sessions you want to be linkable.
 OBSCURA_FINGERPRINT_SEED=3742901571 obscura serve --stealth
 ```
 
+### `OBSCURA_LANGUAGES`, `OBSCURA_SCREEN`, `OBSCURA_HARDWARE_CONCURRENCY`, `OBSCURA_DEVICE_MEMORY`
+
+Report the values of a particular machine instead of the built-in or
+randomized ones. Unset variables keep the default behavior; invalid values log
+a warning and are ignored.
+
+| Variable | Example | Applies to |
+|---|---|---|
+| `OBSCURA_LANGUAGES` | `zh-TW,zh,en-US,en` | `navigator.language` and `languages`, the `Intl` default locale, `Accept-Language` on HTTP and WebSocket requests |
+| `OBSCURA_SCREEN` | `1920x1080` | `screen` and the outer window size |
+| `OBSCURA_HARDWARE_CONCURRENCY` | `8` | `navigator.hardwareConcurrency` |
+| `OBSCURA_DEVICE_MEMORY` | `8` | `navigator.deviceMemory` |
+
+CDP emulation still overrides them. [Identities](Manage-identities.md) can save
+them as `languages`, `screen`, `hardware_concurrency` and `device_memory`.
+
 ### `OBSCURA_IDENTITIES_DIR`
 
 Directory holding saved identities. Defaults to

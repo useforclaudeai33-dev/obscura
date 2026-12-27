@@ -3,6 +3,7 @@ mod document_progress;
 pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
 pub mod cookies;
 pub mod encoding;
+pub mod identity_overrides;
 pub mod interceptor;
 pub mod robots;
 pub mod blocklist;
@@ -24,6 +25,7 @@ pub use encoding::{
     decode_non_html, decode_response, decode_response_with_name, decode_with_label, label_name,
     url_encode_query,
 };
+pub use identity_overrides::{identity_overrides, IdentityOverrides};
 pub use robots::RobotsCache;
 pub use blocklist::is_blocked as is_tracker_blocked;
 pub use stealth_platform::StealthPlatform;

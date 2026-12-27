@@ -88,6 +88,10 @@ not silently drop a setting:
   "timezone": "America/New_York",
   "geolocation": "40.71,-74.00",
   "platform": "macos",
+  "languages": "en-US,en",
+  "screen": "1920x1080",
+  "hardware_concurrency": 8,
+  "device_memory": 8,
   "fingerprint_seed": 3742901571,
   "stealth": true
 }

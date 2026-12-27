@@ -329,6 +329,12 @@ if (_origStackDesc && _origStackDesc.get) {
 }
 
 let _fpSeed = 0;
+// Values the operator configured for this process (OBSCURA_LANGUAGES,
+// OBSCURA_SCREEN, OBSCURA_HARDWARE_CONCURRENCY, OBSCURA_DEVICE_MEMORY). Each
+// one wins over the seeded value it replaces.
+let _identity = {};
+let _languagesKey = null;
+let _languagesList = null;
 // Dynamic module/in-order script queue. Module evaluation remains serialized
 // to prevent a re-entrant RefCell panic in deno_core's
 // futures_unordered_driver when SPAs insert multiple <script type=module>
@@ -811,7 +817,7 @@ const _getFp = (function _getFp() {
     compRatio: 12 + (_fpRand(104) - 0.5) * 4,
     batteryLevel: 0.5 + _fpRand(200) * 0.5,
     batteryCharging: _fpRand(201) > 0.3,
-    screen: screenPool[Math.floor(_fpRand(300) * screenPool.length)],
+    screen: _identity.screen || screenPool[Math.floor(_fpRand(300) * screenPool.length)],
     canvasFingerprint: cfp,
   };
   return _fpCache;
@@ -8931,7 +8937,7 @@ globalThis.navigator = {
   } },
   getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
   getGamepads() { return []; },
-  sendBeacon() { return true; },
+  sendBeacon(url, data = null) { return _sendBeacon(arguments.length, url, data); },
   javaEnabled() { return false; },
   geolocation: {
     getCurrentPosition(success, error) {
@@ -8998,12 +9004,21 @@ globalThis.navigator = {
   defGetter('platform', function() {
     return globalThis.__obscura_platform || "Win32";
   });
-  defGetter('language', function() { return globalThis.__obscura_language || "en-US"; });
-  defGetter('languages', function() {
-    const language = globalThis.__obscura_language || "en-US";
-    const base = language.split('-')[0];
-    return base !== language ? [language, base] : [language];
-  });
+  // A CDP locale override wins over the configured list.
+  function _languages() {
+    const configured = _identity.languages;
+    const override = globalThis.__obscura_language;
+    const key = override || (configured ? configured.join() : "en-US");
+    if (_languagesKey !== key) {
+      const base = key.split('-')[0];
+      _languagesList = Object.freeze(
+        !override && configured ? configured.slice() : base !== key ? [key, base] : [key]);
+      _languagesKey = key;
+    }
+    return _languagesList;
+  }
+  defGetter('language', function() { return _languages()[0]; });
+  defGetter('languages', function() { return _languages(); });
 
   // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
   // A Plugin is array-like and index 0 is its first MimeType, so pages read
@@ -9331,6 +9346,40 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
     return new Uint8Array(initBody.buffer, initBody.byteOffset, initBody.byteLength);
   }
   return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
+}
+
+// navigator.sendBeacon. Accepted bytes count against one 64 KiB budget until
+// their request settles; a beacon that does not fit is refused with false.
+const _BEACON_BUDGET = 64 * 1024;
+let _beaconBytesInFlight = 0;
+function _sendBeacon(argumentCount, url, data) {
+  const fail = message => new TypeError("Failed to execute 'sendBeacon' on 'Navigator': " + message);
+  if (argumentCount < 1) throw fail('1 argument required, but only 0 present.');
+  let target;
+  try { target = new URL(String(url), globalThis.document.baseURI); }
+  catch (_) { throw fail('The URL argument is ill-formed or unsupported.'); }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    throw fail('Beacons are only supported over HTTP(S).');
+  }
+  if (typeof ReadableStream !== 'undefined' && data instanceof ReadableStream) {
+    throw fail('sendBeacon cannot have a ReadableStream body.');
+  }
+  const headers = {};
+  const body = _serializeBody(data, headers);
+  const typed = data != null && (typeof data === 'object' || typeof data === 'function') &&
+    (data instanceof Blob || data instanceof FormData || data instanceof URLSearchParams ||
+     data instanceof ArrayBuffer || ArrayBuffer.isView(data));
+  if (data != null && !typed) headers['Content-Type'] = 'text/plain;charset=UTF-8';
+  if (_beaconBytesInFlight + body.byteLength > _BEACON_BUDGET) return false;
+  const type = String(headers['Content-Type'] || '').split(';')[0].trim().toLowerCase();
+  const simple = type === '' || type === 'text/plain' || type === 'multipart/form-data' ||
+    type === 'application/x-www-form-urlencoded';
+  _beaconBytesInFlight += body.byteLength;
+  const settled = () => { _beaconBytesInFlight -= body.byteLength; };
+  _fetch(target.href, {
+    method: 'POST', headers, body, credentials: 'include', mode: simple ? 'no-cors' : 'cors',
+  }).then(settled, settled);
+  return true;
 }
 
 const _requestHeaderGuards = new WeakSet();
@@ -12066,7 +12115,9 @@ globalThis.ElementInternals = class ElementInternals {
 // FILTER_ACCEPT/REJECT/SKIP and most SHOW_* values, so the canonical
 // `acceptNode() { return NodeFilter.FILTER_ACCEPT; }` filter idiom returned
 // undefined and TreeWalker/NodeIterator rejected every node.
-globalThis.NodeFilter = {
+globalThis.NodeFilter = Object.assign(function NodeFilter() {
+  throw new TypeError('Illegal constructor');
+}, {
   SHOW_ALL: 0xFFFFFFFF,
   SHOW_ELEMENT: 0x1,
   SHOW_ATTRIBUTE: 0x2,
@@ -12083,7 +12134,7 @@ globalThis.NodeFilter = {
   FILTER_ACCEPT: 1,
   FILTER_REJECT: 2,
   FILTER_SKIP: 3,
-};
+});
 // ResizeObserver is defined earlier with real per-target firing; the stub
 // that previously lived here was a no-op that clobbered the real class.
 //
@@ -13817,7 +13868,6 @@ globalThis.XMLSerializer = class XMLSerializer {
   }
 };
 globalThis.performance = globalThis.performance || {
-  now: _performanceNow,
   clearResourceTimings(){},
   setResourceTimingBufferSize(){},
   timeOrigin: 0,
@@ -13837,6 +13887,10 @@ globalThis.performance = globalThis.performance || {
   const perf = globalThis.performance;
   globalThis.Performance = class Performance {
     constructor() { throw new TypeError('Illegal constructor'); }
+    now() {
+      if (this !== perf) throw new TypeError('Illegal invocation');
+      return _performanceNow();
+    }
   };
   Object.setPrototypeOf(perf, Performance.prototype);
   const buffers = Object.assign(Object.create(null), {mark: [], measure: []});
@@ -16790,6 +16844,10 @@ function _newChildNodes(nid, node) {
 // priority, otherwise one match returns its element and duplicate elements
 // return a live-shaped HTMLCollection in tree order.
 const _windowNamedPropertyNames = new Set();
+// The named properties object: Window's named properties are inherited, never
+// own, so a page's own `var` or assignment shadows them.
+const _windowProperties = Object.create(Object.getPrototypeOf(Object.getPrototypeOf(globalThis)));
+Object.setPrototypeOf(Object.getPrototypeOf(globalThis), _windowProperties);
 const _windowNamedNameTags = new Set(["embed", "form", "iframe", "img", "object"]);
 
 function _windowNameEligibleElement(element) {
@@ -16817,16 +16875,15 @@ function _windowNamedValue(name) {
 function _ensureWindowNamedProperty(name) {
   name = String(name || "");
   if (!name || _windowNamedPropertyNames.has(name)) return;
-  // Existing own Window properties win over named elements.
-  if (Object.prototype.hasOwnProperty.call(globalThis, name)) return;
+  // Existing Window properties, own or inherited, win over named elements.
+  if (name in globalThis) return;
   try {
-    Object.defineProperty(globalThis, name, {
+    const accessor = {
       get() { return _windowNamedValue(name); },
       set(value) {
         // A named element is a legacy platform property, not a read-only
         // Window attribute. An ordinary assignment shadows it with an own
         // data property, including in strict-mode bootstrap scripts.
-        _windowNamedPropertyNames.delete(name);
         Object.defineProperty(globalThis, name, {
           value,
           writable: true,
@@ -16835,8 +16892,11 @@ function _ensureWindowNamedProperty(name) {
         });
       },
       configurable: true,
-      enumerable: true,
-    });
+      enumerable: false,
+    };
+    _markNativeGetter(accessor.get, name);
+    _markNativeSetter(accessor.set, name);
+    Object.defineProperty(_windowProperties, name, accessor);
     _windowNamedPropertyNames.add(name);
   } catch (_error) {}
 }
@@ -16844,7 +16904,7 @@ function _ensureWindowNamedProperty(name) {
 function _reconcileWindowNamedProperty(name) {
   if (!_windowNamedPropertyNames.has(name)) return;
   if (_windowNamedCandidates(name).length !== 0) return;
-  try { delete globalThis[name]; } catch (_error) {}
+  try { delete _windowProperties[name]; } catch (_error) {}
   _windowNamedPropertyNames.delete(name);
 }
 
@@ -16869,7 +16929,7 @@ function _reconcileWindowNamedProperties(names) {
   const present = _windowNamedNamesInTree(doc);
   for (const name of names) {
     if (_windowNamedPropertyNames.has(name) && !present.has(name)) {
-      try { delete globalThis[name]; } catch (_error) {}
+      try { delete _windowProperties[name]; } catch (_error) {}
       _windowNamedPropertyNames.delete(name);
     }
   }
@@ -21846,6 +21906,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   const seed = __obscuraCore.ops.op_fingerprint_seed();
   _fpSeed = seed < 0 ? (Date.now() ^ (Math.random() * 0xFFFFFFFF >>> 0)) : seed;
   _fpCache = null;
+  _identity = JSON.parse(__obscuraCore.ops.op_identity_overrides());
   // A real navigation just completed (this runs after set_url), so drop any
   // URL a location setter previewed synchronously and let document_url drive
   // location.href again, including any redirect target.
@@ -21887,9 +21948,9 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   globalThis.outerHeight = Math.max(globalThis.screen.availHeight, vh);
 
   var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
-  globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
+  globalThis.__obscura_hw = _identity.hardwareConcurrency || hwValues[Math.floor(_fpRand(400) * hwValues.length)];
   var memValues = globalThis.__obscura_stealth ? [4, 8] : [0.25, 0.5, 1, 2, 4, 8];
-  globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
+  globalThis.__obscura_mem = _identity.deviceMemory || memValues[Math.floor(_fpRand(401) * memValues.length)];
 
   const timing = {};
   for (const name of Object.keys(JSON.parse(_dom('performance_timing')))) {
@@ -22595,6 +22656,89 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
     var val;
     try { val = globalThis[name]; } catch (e) { continue; }
     if (typeof val === 'function') { walk(val); }
+  }
+})();
+
+// Payment Request, for an engine that has no payment handler: requests can be
+// built and queried, and no method is ever supported.
+if (typeof globalThis.PaymentRequest === 'undefined') {
+  globalThis.PaymentRequest = class PaymentRequest extends EventTarget {
+    #id;
+    #state = 'created';
+    constructor(methodData, details) {
+      super();
+      const fail = message => new TypeError("Failed to construct 'PaymentRequest': " + message);
+      if (arguments.length < 2) throw fail('2 arguments required, but only ' + arguments.length + ' present.');
+      const methods = Array.from(methodData);
+      if (methods.length === 0) throw fail('At least one payment method is required');
+      if (methods.some(method => !method || method.supportedMethods === undefined)) {
+        throw fail('required member supportedMethods is undefined.');
+      }
+      if (!details || details.total === undefined) throw fail('required member total is undefined.');
+      this.#id = details.id === undefined ? crypto.randomUUID() : String(details.id);
+    }
+    get id() { return this.#id; }
+    canMakePayment() { return Promise.resolve(false); }
+    hasEnrolledInstrument() { return Promise.resolve(false); }
+    show() {
+      if (this.#state !== 'created') {
+        return Promise.reject(new DOMException('Already called show() once', 'InvalidStateError'));
+      }
+      this.#state = 'closed';
+      return Promise.reject(new DOMException('The payment method is not supported.', 'NotSupportedError'));
+    }
+    abort() {
+      return Promise.reject(new DOMException('No show() in progress', 'InvalidStateError'));
+    }
+  };
+  Object.defineProperty(globalThis.PaymentRequest, 'length', { value: 2, configurable: true });
+  Object.defineProperty(globalThis.PaymentRequest.prototype, Symbol.toStringTag, {
+    value: 'PaymentRequest', configurable: true,
+  });
+  _markNative(globalThis.PaymentRequest);
+  for (const key of ['canMakePayment', 'hasEnrolledInstrument', 'show', 'abort']) {
+    _markNative(globalThis.PaymentRequest.prototype[key]);
+  }
+  _markNativeGetter(Object.getOwnPropertyDescriptor(globalThis.PaymentRequest.prototype, 'id').get, 'id');
+}
+
+// Window attributes are accessors and Window operations are named functions.
+// Everything above writes them as plain assignments, which leaves data
+// properties and anonymous functions, so give them their platform shape once
+// the global object is complete.
+(function _shapeWindowMembers() {
+  const attributes = {
+    // [Replaceable]: assignment stores a new value.
+    replaceable: ['screen', 'visualViewport', 'performance', 'innerWidth', 'innerHeight', 'outerWidth',
+      'outerHeight', 'screenX', 'screenY', 'screenLeft', 'screenTop', 'devicePixelRatio'],
+    readonly: ['navigator', 'crypto', 'customElements', 'frameElement', 'speechSynthesis'],
+  };
+  for (const kind in attributes) {
+    for (const name of attributes[kind]) {
+      const own = Object.getOwnPropertyDescriptor(globalThis, name);
+      if (!own || !own.configurable || own.get || own.set) continue;
+      let current = own.value;
+      const accessor = {
+        get() { return current; },
+        set: kind === 'replaceable' ? function(value) { current = value; } : undefined,
+        enumerable: true,
+        configurable: true,
+      };
+      Object.defineProperty(globalThis, name, accessor);
+    }
+  }
+  const internal = new Set(globalThis.__obscura_hide_list);
+  for (const name of Object.getOwnPropertyNames(globalThis)) {
+    if (!/^[a-z]/.test(name) || /^webkit/.test(name) || name === 'constructor' || internal.has(name)) continue;
+    const own = Object.getOwnPropertyDescriptor(globalThis, name);
+    if (own.get) _markNativeGetter(own.get, name);
+    if (own.set) _markNativeSetter(own.set, name);
+    const fn = own.value;
+    if (typeof fn !== 'function' || !Object.isExtensible(fn)) continue;
+    if (fn.name !== name) {
+      try { Object.defineProperty(fn, 'name', { value: name, configurable: true }); } catch (_) {}
+    }
+    if (!/\{\s*\[native code\]\s*\}\s*$/.test(_origToString.call(fn))) _markNative(fn);
   }
 })();
 

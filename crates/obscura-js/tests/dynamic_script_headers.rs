@@ -350,10 +350,9 @@ async fn a_cross_site_redirect_back_to_the_document_keeps_its_site_and_referrer(
     assert_script_redirect_back_to_document("localhost", "cross-site").await;
 }
 
-/// A destination that is not a script keeps sending exactly what it sent
-/// before: the script subresource headers belong to script requests only.
+/// fetch() carries its own fetch metadata, never a script's or a navigation's.
 #[tokio::test(flavor = "current_thread")]
-async fn a_plain_fetch_does_not_gain_script_headers() {
+async fn a_plain_fetch_carries_fetch_metadata() {
     let (origin, requests) = spawn_recording_server(script_response);
     let document_url = format!("{origin}/page");
     let mut runtime = runtime_for(&document_url).await;
@@ -371,27 +370,77 @@ async fn a_plain_fetch_does_not_gain_script_headers() {
     assert_eq!(value, serde_json::json!(SCRIPT_BODY));
 
     let request = only_request(&requests);
-    for name in [
-        "referer",
-        "sec-fetch-dest",
-        "sec-fetch-mode",
-        "sec-fetch-site",
+    for (name, expected) in [
+        ("accept", "*/*"),
+        ("referer", document_url.as_str()),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-site", "same-origin"),
     ] {
-        assert!(
-            !header_names(&request).iter().any(|sent| sent == name),
-            "a non-script destination must not send `{name}`: {request}"
-        );
+        assert_eq!(header_value(&request, name).as_deref(), Some(expected), "{name}: {request}");
+        assert_eq!(header_count(&request, name), 1, "{name}: {request}");
     }
-    // The transport already sends its own `Accept: */*` for every request;
-    // a non-script destination must keep exactly that one header.
-    assert_eq!(
-        header_count(&request, "accept"),
-        1,
-        "a non-script destination must keep the single transport `Accept`: {request}"
-    );
-    assert_eq!(
-        header_value(&request, "accept").as_deref(),
-        Some("*/*"),
-        "a non-script destination must not change the transport `Accept`: {request}"
-    );
+}
+
+/// The same request over the stealth transport, whose defaults describe a
+/// navigation.
+#[cfg(feature = "stealth")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_stealth_fetch_does_not_claim_to_be_a_navigation() {
+    let (origin, requests) = spawn_recording_server(script_response);
+    let document_url = format!("{origin}/page");
+    let mut runtime = runtime_for(&document_url).await;
+    runtime.set_stealth_client(Arc::new(obscura_net::StealthHttpClient::with_proxy(
+        Arc::new(CookieJar::new()), None, true,
+    )));
+    runtime
+        .evaluate_for_cdp(r#"(async () => (await fetch("/data.js")).text())()"#, true, true)
+        .await
+        .expect("fetch evaluation");
+    let request = only_request(&requests);
+    for (name, expected) in [
+        ("accept", "*/*"),
+        ("referer", document_url.as_str()),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-site", "same-origin"),
+        ("priority", "u=1, i"),
+    ] {
+        assert_eq!(header_value(&request, name).as_deref(), Some(expected), "{name}: {request}");
+        assert_eq!(header_count(&request, name), 1, "{name}: {request}");
+    }
+}
+
+/// sendBeacon() reports true for a request it really sends.
+#[tokio::test(flavor = "current_thread")]
+async fn send_beacon_posts_its_data() {
+    let (origin, requests) = spawn_recording_server(script_response);
+    let document_url = format!("{origin}/page");
+    let mut runtime = runtime_for(&document_url).await;
+    let value = runtime
+        .evaluate_for_cdp(
+            r#"(async () => {
+                const queued = navigator.sendBeacon('/vitals', 'hello');
+                const oversized = navigator.sendBeacon('/vitals', new Uint8Array(65537));
+                let rejected = '';
+                try { navigator.sendBeacon('ftp://example.com/', ''); } catch (error) { rejected = error.name; }
+                await (await fetch('/after')).text();
+                return [queued, oversized, rejected];
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .expect("beacon evaluation")
+        .value
+        .expect("beacon value");
+    assert_eq!(value, serde_json::json!([true, false, "TypeError"]));
+    let logged = requests.lock().expect("request log").clone();
+    let beacons: Vec<_> = logged.iter().filter(|request| request.starts_with("POST /vitals ")).collect();
+    assert_eq!(beacons.len(), 1, "{logged:?}");
+    let beacon = beacons[0];
+    assert_eq!(header_value(beacon, "content-type").as_deref(), Some("text/plain;charset=UTF-8"));
+    assert_eq!(header_value(beacon, "content-length").as_deref(), Some("5"));
+    assert_eq!(header_value(beacon, "sec-fetch-mode").as_deref(), Some("no-cors"));
+    assert_eq!(header_value(beacon, "origin").as_deref(), Some(origin.as_str()));
 }

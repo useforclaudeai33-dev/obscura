@@ -464,6 +464,9 @@ impl StealthHttpClient {
                 .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
                 .header("sec-fetch-mode", request.mode.header_value())
                 .header("sec-fetch-dest", request.destination());
+            if let Some(languages) = crate::identity_overrides().accept_language() {
+                req = req.header("accept-language", languages);
+            }
             if request.mode == RequestMode::Navigate {
                 req = req
                     .header("upgrade-insecure-requests", "1")
@@ -702,6 +705,9 @@ impl StealthHttpClient {
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
         let mut req = self.client()?.request(req_method, url.as_str());
+        if let Some(languages) = crate::identity_overrides().accept_language() {
+            req = req.header("accept-language", languages);
+        }
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
