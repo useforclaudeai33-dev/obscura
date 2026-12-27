@@ -1714,6 +1714,8 @@ pub async fn handle(
             Ok(json!({}))
         }
         "setInterceptFileChooserDialog" => Ok(json!({})),
+        // There is no window to raise; every page already runs as if in front.
+        "bringToFront" => Ok(json!({})),
         // Obscura does not download files to disk, so there is no behavior to
         // configure; ack it so clients that set it do not warn (issue #340).
         "setDownloadBehavior" => Ok(json!({})),
@@ -4137,6 +4139,16 @@ mod tests {
             "clip":{"x":0,"y":0,"width":980,"height":60,"scale":412.0_f32 / 980.0}
         }), &mut ctx, &session).await.unwrap();
         assert_eq!(decode_capture(&fit).1.dimensions(), (1082, 66));
+    }
+
+    #[tokio::test]
+    async fn headless_no_op_methods_are_accepted() {
+        let mut ctx = CdpContext::new();
+        assert_eq!(handle("bringToFront", &json!({}), &mut ctx, &None).await, Ok(json!({})));
+        assert_eq!(
+            crate::domains::network::handle("setBypassServiceWorker", &json!({"bypass": true}), &mut ctx, &None).await,
+            Ok(json!({})),
+        );
     }
 
     #[tokio::test]

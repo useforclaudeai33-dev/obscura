@@ -100,6 +100,8 @@ pub async fn handle(
             Ok(json!({}))
         }
         "setCacheDisabled" => Ok(json!({})),
+        // No service worker ever runs here, so requests always bypass one.
+        "setBypassServiceWorker" => Ok(json!({})),
         "setRequestInterception" => Ok(json!({})),
         "setBlockedURLs" => {
             let patterns = params

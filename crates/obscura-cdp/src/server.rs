@@ -1642,8 +1642,7 @@ fn advance_fetch_intercept(
         let _ = reply_tx.send(json!({
             "method": "Fetch.requestPaused", "sessionId": route.session_id,
             "params": {"requestId": request_id, "networkId": route.network_id, "request": route.request,
-                "frameId": route.frame_id, "resourceType": route.resource_type,
-                "responseErrorReason": null, "responseStatusCode": null, "responseHeaders": null},
+                "frameId": route.frame_id, "resourceType": route.resource_type},
         }).to_string());
         intercepted_paused.insert(request_id, paused);
     } else {
@@ -1781,9 +1780,6 @@ fn emit_routed_intercepted_request(
             "frameId": frame_id,
             "resourceType": intercepted.resource_type,
             "networkId": intercepted.request_id,
-            "responseErrorReason": null,
-            "responseStatusCode": null,
-            "responseHeaders": null,
         },
         "sessionId": session_id,
     });
@@ -2990,6 +2986,11 @@ mod tests {
         assert_eq!(observer["sessionId"], "observer");
         assert_eq!(pause["method"], "Fetch.requestPaused");
         assert_eq!(pause["sessionId"], "driver");
+        // Clients tell the request stage from the response stage by whether
+        // these optional members are present, so null is not the same as absent.
+        for member in ["responseErrorReason", "responseStatusCode", "responseHeaders"] {
+            assert!(pause["params"].get(member).is_none(), "{member} belongs to the response stage");
+        }
         assert_eq!(paused.len(), 1);
         assert!(paused.contains_key("fetch-1"));
         assert!(rx.try_recv().is_err());
