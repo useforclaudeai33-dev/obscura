@@ -3523,7 +3523,7 @@ impl Page {
         let preload_sources = self.preload_scripts.clone();
         if let Some(js) = &mut self.js {
             for source in &preload_sources {
-                if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
+                if let Err(e) = js.execute_script_guarded("", source.as_str()) {
                     tracing::debug!("Preload script error: {}", e);
                 }
             }
@@ -4598,7 +4598,7 @@ impl Page {
             let preload_sources = self.preload_scripts.clone();
             if let Some(js) = &mut self.js {
                 for source in &preload_sources {
-                    if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
+                    if let Err(e) = js.execute_script_guarded("", source.as_str()) {
                         tracing::debug!("Preload script error on about:blank: {}", e);
                     }
                 }
@@ -5779,8 +5779,21 @@ impl Page {
     }
 
     pub fn evaluate(&mut self, expression: &str) -> serde_json::Value {
+        self.evaluate_with(expression, ObscuraJsRuntime::evaluate)
+    }
+
+    /// Evaluate the engine's own code; see [`ObscuraJsRuntime::evaluate_host`].
+    pub fn evaluate_host(&mut self, expression: &str) -> serde_json::Value {
+        self.evaluate_with(expression, ObscuraJsRuntime::evaluate_host)
+    }
+
+    fn evaluate_with(
+        &mut self,
+        expression: &str,
+        run: fn(&mut ObscuraJsRuntime, &str) -> Result<serde_json::Value, String>,
+    ) -> serde_json::Value {
         if let Some(js) = &mut self.js {
-            match js.evaluate(expression) {
+            match run(js, expression) {
                 Ok(val) => val,
                 Err(e) => {
                     tracing::debug!(
@@ -6163,7 +6176,7 @@ impl Page {
 
     pub fn execute_preload_script(&mut self, source: &str) -> Result<(), String> {
         if let Some(js) = &mut self.js {
-            js.execute_script("<preload>", source)
+            js.execute_script("", source)
         } else {
             Err("No JS runtime".to_string())
         }

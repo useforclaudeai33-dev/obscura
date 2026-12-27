@@ -445,6 +445,7 @@ async function __fetchDynClassicScript(task) {
       throw new Error('HTTP ' + (parsed.status || 0));
     }
     body = parsed.body;
+    task.responseUrl = parsed.url;
   }
   return body;
 }
@@ -457,8 +458,10 @@ function __startDynClassicFetch(task) {
     error => ({ error }),
   );
 }
-function _executeClassicScript(source) {
-  __obscuraCore.ops.op_execute_classic_script(_executeClassicScript, source);
+// The name is the script's URL, or the document's for an inline script. Stack
+// frames show it and import() resolves against it.
+function _executeClassicScript(source, name) {
+  __obscuraCore.ops.op_execute_classic_script(_executeClassicScript, source, name || '');
 }
 async function __runDynScriptTask(task) {
   try {
@@ -482,7 +485,7 @@ async function __runDynScriptTask(task) {
           const execute = () => {
             const previousNid = globalThis.__currentScriptNid;
             globalThis.__currentScriptNid = task.nid;
-            try { _executeClassicScript(body); }
+            try { _executeClassicScript(body, task.inlineCode === undefined ? task.responseUrl || task.url : _documentBase()); }
             catch(e) { console.error('Dynamic script error (' + task.url + '):', e.message); }
             finally { globalThis.__currentScriptNid = previousNid || 0; }
             resolve();
@@ -2545,7 +2548,7 @@ function __prepareInsertedScript(script) {
     __processParserBlockingScriptQueue();
   } else {
     globalThis.__currentScriptNid = script._nid;
-    try { _executeClassicScript(code); }
+    try { _executeClassicScript(code, _documentBase()); }
     catch(e) { console.error('Dynamic inline script error:', e.message); }
     finally { globalThis.__currentScriptNid = prevNid || 0; }
   }
@@ -18986,7 +18989,8 @@ function _canvasDimension(canvas, name, fallback) {
 function _canvasSetDimension(canvas, name, value) {
   value >>>= 0;
   _canvasApply(_canvasSetAttribute, canvas, [name, String(value)]);
-  if (canvas._ctx) canvas._ctx._resizeFromCanvas();
+  // A discarding WebGL context reads its size from the canvas and keeps none.
+  canvas._ctx?._resizeFromCanvas?.();
 }
 class HTMLCanvasElement extends Element {
   constructor(nid, token) {
@@ -19017,14 +19021,14 @@ class HTMLCanvasElement extends Element {
     super.setAttribute(name, value);
     const normalized = String(name).toLowerCase();
     if (this._ctx && (normalized === 'width' || normalized === 'height')) {
-      this._ctx._resizeFromCanvas();
+      this._ctx._resizeFromCanvas?.();
     }
   }
   removeAttribute(name) {
     super.removeAttribute(name);
     const normalized = String(name).toLowerCase();
     if (this._ctx && (normalized === 'width' || normalized === 'height')) {
-      this._ctx._resizeFromCanvas();
+      this._ctx._resizeFromCanvas?.();
     }
   }
 }

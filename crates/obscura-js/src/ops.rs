@@ -2609,13 +2609,12 @@ fn op_execute_classic_script<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     realm: v8::Local<'s, v8::Object>,
     source: v8::Local<'s, v8::String>,
+    name: v8::Local<'s, v8::String>,
 ) -> Result<(), deno_error::JsErrorBox> {
     // Bound ops live in main; use the private caller's creation realm for frames.
     let context = realm.get_creation_context(scope)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid script realm"))?;
     let scope = &mut v8::ContextScope::new(scope, context);
-    // shortcut: preserve document-based imports until per-script bases are tracked.
-    let name = v8::String::empty(scope);
     let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None,
         false, false, false, None);
     if let Some(script) = v8::Script::compile(scope, source, Some(&origin)) {

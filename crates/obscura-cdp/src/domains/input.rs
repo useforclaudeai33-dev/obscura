@@ -480,7 +480,7 @@ async fn handle_with_hit_source(
             if let Some(page) = ctx.get_session_page_mut(session_id) {
                 // IME commits snapshot the final caret before beforeinput.
                 // Keyboard insertion instead follows the handler's selection.
-                page.evaluate(&insert_text_js(text, true));
+                page.evaluate_host(&insert_text_js(text, true));
             }
             Ok(json!({}))
         }
@@ -513,12 +513,12 @@ async fn handle_with_hit_source(
                             code = js_str(code),
                             virtual_key_code = virtual_key_code,
                         );
-                        if page.evaluate(&js).as_bool() == Some(false) {
+                        if page.evaluate_host(&js).as_bool() == Some(false) {
                             return Ok(json!({}));
                         }
 
                         if !text.is_empty() && text != "\r" && text != "\n" {
-                            page.evaluate(&insert_text_js(text, false));
+                            page.evaluate_host(&insert_text_js(text, false));
                         }
 
                         if key == "Enter" {
@@ -546,15 +546,15 @@ async fn handle_with_hit_source(
                                 }\
                             })()".replace("$VK", &virtual_key_code.to_string())
                                 .replace("$MODIFIERS", &format!("altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}"));
-                            page.evaluate(&js);
+                            page.evaluate_host(&js);
                         }
 
                         if key == "Backspace" {
-                            page.evaluate(BACKSPACE_JS);
+                            page.evaluate_host(BACKSPACE_JS);
                         }
 
                         if key == "Delete" {
-                            page.evaluate(DELETE_JS);
+                            page.evaluate_host(DELETE_JS);
                         }
                     }
                     "keyUp" => {
@@ -568,11 +568,11 @@ async fn handle_with_hit_source(
                             code = js_str(code),
                             virtual_key_code = virtual_key_code,
                         );
-                        page.evaluate(&js);
+                        page.evaluate_host(&js);
                     }
                     "char" => {
                         if !text.is_empty() {
-                            page.evaluate(&insert_text_js(text, false));
+                            page.evaluate_host(&insert_text_js(text, false));
                             // Pump event loop so Angular change detection picks up the input
                             page.settle(50).await;
                         }

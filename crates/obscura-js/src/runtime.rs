@@ -144,6 +144,45 @@ pub fn retain_read_only_heap() {
     });
 }
 
+/// Build an error's stack from page frames only.
+///
+/// The DOM is written in JavaScript here, so `element.click()` runs through
+/// bootstrap functions. In a browser that code is native and never appears in
+/// a stack trace. Engine scripts have names no document can have: `<...>` or
+/// `ext:`. Scripts a CDP client supplies have an empty name and stay visible as
+/// `<anonymous>`.
+fn page_stack_trace<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    error: v8::Local<'s, v8::Value>,
+    sites: v8::Local<'s, v8::Array>,
+) -> v8::Local<'s, v8::Value> {
+    let mut kept: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(sites.length() as usize);
+    for index in 0..sites.length() {
+        let Some(site) = sites.get_index(scope, index) else { continue };
+        if !is_engine_frame(scope, site) {
+            kept.push(site);
+        }
+    }
+    let sites = v8::Array::new_with_elements(scope, &kept);
+    deno_core::error::prepare_stack_trace_callback(scope, error, sites)
+}
+
+fn is_engine_frame<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    site: v8::Local<'s, v8::Value>,
+) -> bool {
+    let Ok(object) = v8::Local::<v8::Object>::try_from(site) else { return false };
+    let Some(key) = v8::String::new(scope, "getFileName") else { return false };
+    let Some(getter) = object.get(scope, key.into()) else { return false };
+    let Ok(getter) = v8::Local::<v8::Function>::try_from(getter) else { return false };
+    let Some(name) = getter.call(scope, site, &[]) else { return false };
+    if !name.is_string() {
+        return false;
+    }
+    let name = name.to_rust_string_lossy(scope);
+    name.starts_with("ext:") || (name.starts_with('<') && name.ends_with('>'))
+}
+
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 =
@@ -853,6 +892,7 @@ impl ObscuraJsRuntime {
                 op_state.put(Rc::new(RefCell::new(crate::ops::RealmStates::default())));
             }
 
+            runtime.v8_isolate().set_prepare_stack_trace_callback(page_stack_trace);
             let isolate_handle = runtime.v8_isolate().thread_safe_handle();
             let heap_limit_state = std::sync::Arc::new(HeapLimitState::default());
             install_heap_limit_guard(
@@ -3096,12 +3136,22 @@ impl ObscuraJsRuntime {
     }
 
     pub fn evaluate(&mut self, expression: &str) -> Result<serde_json::Value, String> {
+        self.evaluate_named("", expression)
+    }
+
+    /// Evaluate the engine's own code, such as an input event's dispatch. Its
+    /// frames are left out of the stacks the page sees.
+    pub fn evaluate_host(&mut self, expression: &str) -> Result<serde_json::Value, String> {
+        self.evaluate_named("<obscura:host>", expression)
+    }
+
+    fn evaluate_named(&mut self, name: &'static str, expression: &str) -> Result<serde_json::Value, String> {
         #[cfg(feature = "render")]
         self.service_render_resources();
         self.begin_javascript_task();
         let wrapped = Self::wrap_expression(expression);
         let result = self
-            .execute_runtime_script("<eval>", wrapped)
+            .execute_runtime_script(name, wrapped)
             .map_err(|e| format!("JS error: {}", e))?;
         self.v8_to_json(result)
     }
@@ -3111,7 +3161,7 @@ impl ObscuraJsRuntime {
         #[cfg(feature = "render")]
         self.service_render_resources();
         self.begin_javascript_task();
-        let result = self.execute_runtime_script("<eval-script>", script.to_owned())?;
+        let result = self.execute_runtime_script("", script.to_owned())?;
         self.v8_to_json(result)
     }
 
@@ -3200,7 +3250,7 @@ impl ObscuraJsRuntime {
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
             v8::tc_scope!(let scope, scope);
             let source = v8::String::new(scope, expression).ok_or("CDP source allocation failed")?;
-            let name = v8::String::new(scope, "<eval-remote>").ok_or("CDP origin allocation failed")?;
+            let name = v8::String::empty(scope);
             let origin = v8::ScriptOrigin::new(
                 scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
             );
@@ -4588,7 +4638,7 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let wrapped = Self::wrap_expression(expression);
         let token = self.arm_watchdog(timeout);
-        let result = self.runtime().execute_script("<eval>", wrapped);
+        let result = self.runtime().execute_script("", wrapped);
         let fired = self.disarm_watchdog(token);
         if self.recover_heap_limit() {
             return Err("JavaScript heap limit exceeded; execution terminated".to_string());
@@ -4850,7 +4900,12 @@ impl ObscuraJsRuntime {
 
     #[doc(hidden)]
     pub fn dispatch_mouse_script(&mut self, frame: u32, script: &str) -> Result<(), String> {
-        if frame == 0 { return self.evaluate_script(script).map(|_| ()); }
+        if frame == 0 {
+            #[cfg(feature = "render")]
+            self.service_render_resources();
+            self.begin_javascript_task();
+            return self.execute_runtime_script("<obscura:host>", script.to_owned()).map(|_| ());
+        }
         let context = {
             let realms = self.realm_states();
             let realms = realms.borrow();
@@ -6975,10 +7030,40 @@ mod tests {
                 gl.getError(), gl.getParameter(gl.VENDOR), gl.getParameter(gl.RENDERER),
                 gl.getExtension('WEBGL_debug_renderer_info'), illegal,
                 document.createElement('canvas').getContext('webgl').getParameter(gl.VERSION),
-                Function.prototype.toString.call(gl.drawArrays).includes('[native code]')];
+                Function.prototype.toString.call(gl.drawArrays).includes('[native code]'),
+                (canvas.width = 800, canvas.setAttribute('height', '600'),
+                    [gl.drawingBufferWidth, gl.drawingBufferHeight])];
         })()"#).unwrap(), serde_json::json!([true, true, null, null, true, 640, false, true, true, 0,
             "WebKit", "WebKit WebGL", null, "Illegal constructor",
-            "WebGL 1.0 (OpenGL ES 2.0 Chromium)", true]));
+            "WebGL 1.0 (OpenGL ES 2.0 Chromium)", true, [800, 600]]));
+    }
+
+    #[test]
+    fn page_stacks_hold_no_engine_frames() {
+        let mut rt = setup_runtime("<button></button>");
+        rt.execute_script("https://a.test/app.js", r#"
+            globalThis.stacks = [];
+            const button = document.querySelector('button');
+            button.addEventListener('click', () => stacks.push(new Error('here').stack));
+            globalThis.press = function press() { button.click(); };
+            press();
+        "#).unwrap();
+        rt.evaluate("press()").unwrap();
+        rt.evaluate_host("press()").unwrap();
+        rt.execute_script("https://a.test/app.js", r#"
+            Error.prepareStackTrace = (_error, sites) => sites.map(site => String(site.getFileName()));
+            press();
+            delete Error.prepareStackTrace;
+        "#).unwrap();
+        let stacks = rt.evaluate("stacks").unwrap();
+        let frames = |index: usize| stacks[index].as_str().unwrap().lines().skip(1)
+            .map(|line| line.trim().to_string()).collect::<Vec<_>>();
+        assert!(frames(0).len() == 3 && frames(0).iter().all(|line| line.contains("https://a.test/app.js")), "{stacks}");
+        // A client's script stays in the stack, unnamed as in a browser.
+        let client = frames(1);
+        assert!(client.len() > 2 && client[2..].iter().all(|line| line.contains("<anonymous>:")), "{stacks}");
+        assert_eq!(frames(2).len(), 2, "{stacks}");
+        assert_eq!(stacks[3], serde_json::json!(["https://a.test/app.js", "https://a.test/app.js", "https://a.test/app.js"]));
     }
 
     #[test]
