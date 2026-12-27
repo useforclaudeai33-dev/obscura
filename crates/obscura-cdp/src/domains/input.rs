@@ -53,6 +53,34 @@ fn insert_text_js(text: &str, ime_commit: bool) -> String {
     )
 }
 
+// Arrow keys, Home and End change a focused slider or closed drop-down, which
+// then reports the change as a user's edit.
+const STEP_CONTROL_JS: &str = "(function() {\
+    var t = document.activeElement, key = $KEY;\
+    if (!t || globalThis.__obscura_isDisabled(t)) return;\
+    var back = key === 'ArrowLeft' || (t.localName === 'select' ? key === 'ArrowUp' : key === 'ArrowDown');\
+    if (t.localName === 'select' && !t.multiple) {\
+        var options = Array.from(t.options), from = t.selectedIndex, next = from;\
+        var usable = function(i) { var o = options[i], g = o.parentNode; return !o.disabled && !(g && g.localName === 'optgroup' && g.disabled); };\
+        var step = key === 'Home' || (!back && key !== 'End') ? 1 : -1;\
+        for (var i = key === 'Home' ? 0 : key === 'End' ? options.length - 1 : from + step; i >= 0 && i < options.length; i += step) {\
+            if (usable(i)) { next = i; break; }\
+        }\
+        if (next === from) return;\
+        t.selectedIndex = next;\
+    } else if (t.localName === 'input' && t.type === 'range') {\
+        var before = t.value;\
+        try {\
+            if (key === 'Home') globalThis.__obscura_setFieldValue(t, 'value', t.min || '0');\
+            else if (key === 'End') globalThis.__obscura_setFieldValue(t, 'value', t.max || '100');\
+            else if (back) t.stepDown(); else t.stepUp();\
+        } catch (_e) { return; }\
+        if (t.value === before) return;\
+    } else return;\
+    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true,composed:true})));\
+    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('change', {bubbles:true})));\
+})()";
+
 // Backspace deletes the selected range when there is one, so the common
 // "triple-click to select-all, then Backspace to clear" pattern works. With a
 // collapsed caret it removes the character before the caret, and with no
@@ -222,6 +250,8 @@ async fn handle_with_hit_source(
             }
 
             if event_type == "mouseMoved" {
+                // Without `buttons`, the shared default is a pressed left button.
+                let pointer_pressure = if params.get("buttons").and_then(|v| v.as_u64()).unwrap_or(0) == 0 { 0.0 } else { 0.5 };
                 let movement = |target: &str, x: f64, y: f64, through: bool| {
                     format!(
                         "(function() {{\
@@ -236,7 +266,9 @@ async fn handle_with_hit_source(
                                 globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseover', Object.assign({{}}, init, {{relatedTarget:old}}))));\
                                 globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseenter', Object.assign({{}}, init, {{bubbles:false,relatedTarget:old}}))));\
                             }}\
-                            if (!{through}) globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
+                            if ({through}) return;\
+                            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new PointerEvent('pointermove', Object.assign({{}}, init, {{composed:true,button:-1,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure}}}))));\
+                            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
                         }})()"
                     )
                 };
@@ -326,12 +358,18 @@ async fn handle_with_hit_source(
                             globalThis.__obscura_dispatchDomEvent(target, pointer);\
                             var evt = globalThis.__obscura_markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                             globalThis.__obscura_dispatchDomEvent(target, evt);\
-                            if (!{matched_press} || !down || down.button !== {button_code} || {button_code} !== 0) return;\
+                            if (!{matched_press} || !down || down.button !== {button_code}) return;\
                             var clickTarget = down.target;\
                             while (clickTarget && clickTarget !== target && !(clickTarget.contains && clickTarget.contains(target))) {{\
                                 clickTarget = clickTarget.parentElement;\
                             }}\
                             if (!clickTarget) return;\
+                            if ({button_code} !== 0) {{\
+                                var secondary = {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}};\
+                                if (!globalThis.__obscura_isDisabled(clickTarget)) globalThis.__obscura_dispatchDomEvent(clickTarget, globalThis.__obscura_markTrusted(new PointerEvent('auxclick', Object.assign({{pointerId:1,pointerType:'mouse'}}, secondary))));\
+                                if ({button_code} === 2) globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new PointerEvent('contextmenu', Object.assign({{pointerId:1,pointerType:'mouse'}}, secondary, {{detail:0}}))));\
+                                return;\
+                            }}\
                             var tag = clickTarget.tagName;\
                             var type = (clickTarget.getAttribute && clickTarget.getAttribute('type') || '').toLowerCase();\
                             if (globalThis.__obscura_isDisabled(clickTarget)) return;\
@@ -549,6 +587,10 @@ async fn handle_with_hit_source(
                             page.evaluate_host(&js);
                         }
 
+                        if modifiers & !8 == 0 && matches!(key, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End") {
+                            page.evaluate_host(&STEP_CONTROL_JS.replace("$KEY", &js_str(key)));
+                        }
+
                         if key == "Backspace" {
                             page.evaluate_host(BACKSPACE_JS);
                         }
@@ -635,6 +677,41 @@ async fn handle_with_hit_source(
 #[cfg(test)]
 mod tests {
     use super::js_str;
+
+    #[tokio::test]
+    async fn input_defaults_cover_moves_right_clicks_and_arrow_keys() {
+        use serde_json::json;
+        let mut ctx = super::CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some(format!("{id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.navigate("data:text/html,<button>b</button><select><option>a<option disabled>b<option>c</select><input type=range min=0 max=10 step=5 value=5>").await.unwrap();
+        let point = page.evaluate_script(r#"(() => {
+            window.log = [];
+            for (const type of ['pointermove', 'mousemove', 'mouseup', 'auxclick', 'contextmenu', 'click', 'input', 'change'])
+                document.addEventListener(type, e => log.push(type + ':' + e.isTrusted + ':' + (e.button ?? e.target.value)), true);
+            const r = document.querySelector('button').getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2];
+        })()"#).unwrap();
+        for (kind, button, buttons) in [("mouseMoved", "none", 0), ("mouseMoved", "none", 0), ("mousePressed", "right", 2), ("mouseReleased", "right", 0)] {
+            super::handle("dispatchMouseEvent", &json!({"type": kind, "x": point[0], "y": point[1], "button": button,
+                "buttons": buttons, "clickCount": 1}), &mut ctx, &session).await.unwrap();
+        }
+        assert_eq!(ctx.get_session_page_mut(&session).unwrap().evaluate("return log.splice(0);"), json!([
+            "pointermove:true:-1", "mousemove:true:0", "pointermove:true:-1", "mousemove:true:0",
+            "mouseup:true:2", "auxclick:true:2", "contextmenu:true:2"]));
+        for (control, keys, expected) in [
+            ("select", ["ArrowDown", "ArrowDown", "Home"], json!(["input:true:c", "change:true:c", "input:true:a", "change:true:a"])),
+            ("input", ["ArrowUp", "ArrowRight", "ArrowDown"], json!(["input:true:10", "change:true:10", "input:true:5", "change:true:5"])),
+        ] {
+            ctx.get_session_page_mut(&session).unwrap().evaluate_script(&format!("document.querySelector('{control}').focus(); 1")).unwrap();
+            for key in keys {
+                super::handle("dispatchKeyEvent", &json!({"type": "keyDown", "key": key, "code": key}), &mut ctx, &session).await.unwrap();
+            }
+            assert_eq!(ctx.get_session_page_mut(&session).unwrap().evaluate("return log.splice(0);"), expected, "{control}");
+        }
+    }
 
     #[cfg(feature = "render")]
     #[tokio::test]

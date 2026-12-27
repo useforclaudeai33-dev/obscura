@@ -11091,9 +11091,13 @@ function _splitTopLevelCssRules(value) {
       return true;
     }
   };
-  let valid = skipTrivia();
+  let valid = skipTrivia(), malformed = false;
   while (valid && position < css.length) {
     const start = position;
+    // Only an at-rule ends at a semicolon. Anything else runs to its block, and
+    // a stray `;` or `}` before that block makes the rule invalid.
+    const atRule = css[start] === "@";
+    let invalid = false;
     let quote = "", comment = false, escaped = false;
     let parens = 0, braces = 0, complete = false;
     for (; position < css.length; position++) {
@@ -11112,22 +11116,26 @@ function _splitTopLevelCssRules(value) {
       if (parens) continue;
       if (ch === "{") { braces++; continue; }
       if (ch === "}") {
-        if (!braces) break;
+        if (!braces) { invalid = true; continue; }
         braces--;
         if (!braces) { position++; complete = true; break; }
         continue;
       }
-      if (ch === ";" && !braces) { position++; complete = true; break; }
+      if (ch === ";" && !braces) {
+        if (atRule) { position++; complete = true; break; }
+        invalid = true;
+      }
     }
     if (!complete || quote || comment || braces || parens) {
       valid = false;
       break;
     }
     const text = css.slice(start, position).trim();
-    if (text) rules.push(text);
+    if (invalid) malformed = true;
+    else if (text) rules.push(text);
     valid = skipTrivia();
   }
-  return { rules, valid: valid && position >= css.length };
+  return { rules, valid: valid && !malformed && position >= css.length };
 }
 
 function _cssRuleFromText(text) {

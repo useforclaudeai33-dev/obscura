@@ -7039,6 +7039,18 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_rules_survive_a_stray_fragment() {
+        let mut rt = setup_runtime("<style>.a{color:red}display: flex; gap: 1px; } .b{color:red}\n@import 'x.css';.c{color:red}</style>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const sheet = document.querySelector('style').sheet;
+            const rules = [...sheet.cssRules].map(rule => rule.selectorText).filter(Boolean);
+            let rejected = false;
+            try { sheet.insertRule('} .d{color:red}', 0); } catch (_error) { rejected = true; }
+            return [rules, rejected];
+        })()"#).unwrap(), serde_json::json!([[".a", ".c"], true]));
+    }
+
+    #[test]
     fn page_stacks_hold_no_engine_frames() {
         let mut rt = setup_runtime("<button></button>");
         rt.execute_script("https://a.test/app.js", r#"
