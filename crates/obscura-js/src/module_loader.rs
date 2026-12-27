@@ -19,7 +19,7 @@ use deno_core::ModuleSpecifier;
 use deno_error::JsErrorBox;
 
 use crate::import_map::ImportMap;
-use crate::ops::{ObscuraState, JsNetworkEvent, CachedNetworkResponseBody, StoredNetworkResponseBody, FetchNetworkGuard, record_network_completion};
+use crate::ops::{InterceptResolution, InterceptedRequest, should_intercept_url, ObscuraState, JsNetworkEvent, CachedNetworkResponseBody, StoredNetworkResponseBody, FetchNetworkGuard, record_network_completion};
 
 /// Observable network activity for ES-module graphs.
 ///
@@ -350,6 +350,31 @@ type PageNetwork = Result<
     String,
 >;
 
+/// The page's Fetch interception channel, when it applies to this module URL.
+/// The state borrow must end here: the client may take arbitrarily long to
+/// answer, and page work continues while the graph load waits.
+fn module_interception(
+    page_state: Option<&Weak<RefCell<ObscuraState>>>,
+    url: &str,
+) -> Result<Option<(tokio::sync::mpsc::UnboundedSender<InterceptedRequest>, String)>, String> {
+    let Some(state) = page_state.and_then(Weak::upgrade) else { return Ok(None); };
+    let state = state
+        .try_borrow()
+        .map_err(|_| "Module loader page state is already borrowed".to_string())?;
+    if !should_intercept_url(state.intercept_enabled, &state.intercept_url_patterns, url) {
+        return Ok(None);
+    }
+    Ok(state.intercept_tx.clone().map(|tx| (tx, state.intercept_page_id.clone())))
+}
+
+/// Request-local changes from Fetch.continueRequest.
+struct ModuleOverrides {
+    url: Option<ModuleSpecifier>,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    body: Option<Vec<u8>>,
+}
+
 async fn fetch_module(
     url: String,
     proxy_configured: bool,
@@ -384,6 +409,8 @@ async fn fetch_module(
         }),
     });
     let is_data = requested.scheme() == "data";
+    let mut intercepted = false;
+    let mut method = "GET".to_string();
     let resp = if is_data {
         let data = data_url::DataUrl::process(&url)
             .map_err(|error| io_err(format!("Invalid module data URL: {error}")))?;
@@ -409,6 +436,149 @@ async fn fetch_module(
         let (client, stealth, callbacks) = page_network.map_err(io_err)?;
         let request =
             obscura_net::ResourceRequest::module_script(&document_url, &referrer);
+        let mut fulfilled = None;
+        let mut overrides = None;
+        // Module scripts pause for Fetch interception like classic scripts.
+        if let Some((tx, page_id)) =
+            module_interception(page_state.as_ref(), &url).map_err(io_err)?
+        {
+            let headers = client.extra_headers.read().await.clone();
+            let (resolver, resolution) = tokio::sync::oneshot::channel();
+            let paused = InterceptedRequest {
+                request_id: request_id.clone(),
+                page_id,
+                url: url.clone(),
+                method: method.clone(),
+                headers: headers.clone(),
+                resource_type: "Script".to_string(),
+                resolver,
+            };
+            if tx.send(paused).is_ok() {
+                intercepted = true;
+                if let Some(event) =
+                    network_guard.as_mut().and_then(|guard| guard.event.as_mut())
+                {
+                    event.intercepted = true;
+                }
+                match resolution.await {
+                    Ok(InterceptResolution::Fulfill {
+                        status, headers: supplied, body, body_base64,
+                    }) => {
+                        let body = if body_base64.is_empty() {
+                            body.into_bytes()
+                        } else {
+                            BASE64.decode(body_base64).map_err(|error| {
+                                io_err(format!("Invalid fulfilled module body: {error}"))
+                            })?
+                        };
+                        if body.len() > request.max_response_bytes {
+                            return Err(io_err(format!(
+                                "Fulfilled module {url} exceeds the response body limit"
+                            )));
+                        }
+                        let mut response_headers = HashMap::new();
+                        for (name, value) in supplied {
+                            let name = name.to_ascii_lowercase();
+                            if name == "set-cookie" {
+                                for cookie in value.lines() {
+                                    client.cookie_jar.set_cookie(cookie, &requested);
+                                }
+                            }
+                            response_headers.insert(name, value);
+                        }
+                        let response = obscura_net::Response {
+                            url: requested.clone(),
+                            status,
+                            headers: response_headers,
+                            body,
+                            redirected_from: Vec::new(),
+                        };
+                        if let Some(callbacks) = callbacks.as_deref() {
+                            let info = obscura_net::RequestInfo {
+                                url: requested.clone(),
+                                method: method.clone(),
+                                headers,
+                                resource_type: obscura_net::ResourceType::Script,
+                            };
+                            callbacks.fire_request(&info).await;
+                            callbacks.fire_response(&info, &response).await;
+                        }
+                        fulfilled = Some(response);
+                    }
+                    Ok(InterceptResolution::Continue {
+                        url: rewrite, method: new_method, headers, body,
+                    }) => {
+                        let rewrite = rewrite
+                            .map(|rewrite| ModuleSpecifier::parse(&rewrite)
+                                .map_err(|error| io_err(format!(
+                                    "Intercept rewrite to unparsable URL blocked: {error}"
+                                ))))
+                            .transpose()?;
+                        if rewrite.as_ref().is_some_and(|url| {
+                            !matches!(url.scheme(), "http" | "https")
+                        }) {
+                            return Err(io_err("Blocked module script URL scheme".to_string()));
+                        }
+                        // An unmodified request keeps the ordinary cached path.
+                        if rewrite.is_some() || new_method.is_some()
+                            || headers.is_some() || body.is_some()
+                        {
+                            if let Some(new_method) = &new_method {
+                                method = new_method.clone();
+                            }
+                            overrides = Some(ModuleOverrides {
+                                url: rewrite, method: new_method, headers, body,
+                            });
+                        }
+                    }
+                    Ok(InterceptResolution::Fail { reason }) => {
+                        // The interception consumer already reported this
+                        // failure; do not emit a second terminal event.
+                        if let Some(guard) = &mut network_guard { guard.event = None; }
+                        return Err(io_err(format!(
+                            "Module {url} was blocked by interception: {reason}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(io_err(format!("Module {url} interception was aborted")));
+                    }
+                }
+            }
+        }
+        if let Some(response) = fulfilled {
+            response
+        } else if let Some(ModuleOverrides { url: rewrite, method, headers, body }) = overrides {
+            let target = rewrite.as_ref().unwrap_or(&requested);
+            let method = method.as_deref().unwrap_or("GET");
+            #[cfg(feature = "stealth")]
+            let response = match stealth {
+                Some(stealth) => stealth
+                    .fetch_resource_request_with_callbacks(
+                        target, request, method, body, headers, callbacks.as_deref(),
+                    )
+                    .await,
+                None => client
+                    .fetch_resource_request_with_callbacks(
+                        target, request, method, body, headers, callbacks.as_deref(),
+                    )
+                    .await,
+            };
+            #[cfg(not(feature = "stealth"))]
+            let response = {
+                let _ = &stealth;
+                client
+                    .fetch_resource_request_with_callbacks(
+                        target, request, method, body, headers, callbacks.as_deref(),
+                    )
+                    .await
+            };
+            let mut response = response
+                .map_err(|e| io_err(format!("Failed to fetch module {}: {}", url, e)))?;
+            // A rewritten URL is invisible to the page, so the module keeps
+            // the identity (and import.meta.url) it was requested with.
+            if rewrite.is_some() { response.url = requested.clone(); }
+            response
+        } else {
         #[cfg(feature = "stealth")]
         let response = match stealth {
             Some(stealth) => stealth
@@ -442,6 +612,7 @@ async fn fetch_module(
                 .map_err(|e| io_err(format!("Failed to fetch module {}: {}", url, e)))?
         };
         response
+        }
     };
     // A response (including the blocked-tracker sentinel) is
     // not a transport failure, even if evaluation later fails.
@@ -455,8 +626,8 @@ async fn fetch_module(
                 io_err("Module loader page state is already borrowed".to_string())
             })?;
             record_network_completion(&mut state, JsNetworkEvent {
-                request_id, intercepted: false,
-                url: resp.url.to_string(), method: "GET".to_string(),
+                request_id, intercepted,
+                url: resp.url.to_string(), method,
                 resource_type: "Script".to_string(), status: resp.status,
                 response_headers: resp.headers.clone(), body_size: resp.body.len(),
                 timestamp: std::time::SystemTime::now()

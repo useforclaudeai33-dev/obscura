@@ -8956,6 +8956,108 @@ mod tests {
             "fulfilled scripts must never reach the origin server");
     }
 
+    async fn navigate_with_modules(
+        name: &str,
+        mut resolve: impl FnMut(&str) -> obscura_js::ops::InterceptResolution,
+    ) -> (Page, Vec<(String, String)>) {
+        let context = Arc::new(BrowserContext::with_storage_and_network(
+            name.into(), None, false, None, None, true,
+        ));
+        let mut page = Page::new(name.into(), context);
+        let mut requests = page.enable_interception();
+        let mut seen = Vec::new();
+        {
+            let navigation = page.navigate("http://127.0.0.1:9/app/");
+            tokio::pin!(navigation);
+            loop {
+                tokio::select! {
+                    result = &mut navigation => { result.unwrap(); break; }
+                    request = requests.recv() => {
+                        let request = request.unwrap();
+                        let path = url::Url::parse(&request.url).unwrap().path().to_string();
+                        if request.resource_type != "Document" {
+                            assert_eq!(request.resource_type, "Script");
+                            seen.push((path.clone(), request.request_id));
+                        }
+                        request.resolver.send(resolve(&path)).ok().unwrap();
+                    }
+                }
+            }
+        }
+        (page, seen)
+    }
+
+    fn fulfilled(content_type: &str, body: &str) -> obscura_js::ops::InterceptResolution {
+        obscura_js::ops::InterceptResolution::Fulfill {
+            status: 200,
+            headers: [("Content-Type".into(), content_type.into())].into(),
+            body: "not the module body".into(),
+            body_base64: BASE64.encode(body),
+        }
+    }
+
+    const MODULE_DOCUMENT: &str =
+        "<!doctype html><body><script type='module' src='./main.js'></script></body>";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn module_interception_fulfills_entry_static_and_dynamic_imports() {
+        let (mut page, seen) = navigate_with_modules("module-interception-fulfill", |path| match path {
+            "/app/" => fulfilled("text/html", MODULE_DOCUMENT),
+            "/app/main.js" => fulfilled("text/javascript",
+                "import {dep} from './dep.js'; const {dyn} = await import('./dyn.js');\
+                 globalThis.__modules = [dep, dyn, import.meta.url];"),
+            "/app/dep.js" => fulfilled("text/javascript", "export const dep = '\u{4e2d}\u{6587}';"),
+            "/app/dyn.js" => fulfilled("text/javascript", "export const dyn = 'dyn';"),
+            other => panic!("unexpected request {other}"),
+        }).await;
+        // Nothing listens on port 9, so every body came from the interceptor.
+        assert_eq!(page.js.as_mut().unwrap().evaluate("globalThis.__modules").unwrap(),
+            serde_json::json!(["\u{4e2d}\u{6587}", "dyn", "http://127.0.0.1:9/app/main.js"]));
+        let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["/app/main.js", "/app/dep.js", "/app/dyn.js"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn module_interception_continues_with_request_local_overrides() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/changed.js", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new(); let mut chunk = [0; 4096];
+            while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                let length = socket.read(&mut chunk).await.unwrap(); assert!(length > 0);
+                bytes.extend_from_slice(&chunk[..length]);
+            }
+            let head = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            assert!(head.starts_with("get /changed.js http/1.1"));
+            assert!(head.contains("x-module-probe: isolated"));
+            let body = "globalThis.__continued = import.meta.url;";
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let (mut page, _) = navigate_with_modules("module-interception-continue", |path| match path {
+            "/app/" => fulfilled("text/html", MODULE_DOCUMENT),
+            _ => obscura_js::ops::InterceptResolution::Continue {
+                url: Some(target.clone()), method: None, body: None,
+                headers: Some([("x-module-probe".into(), "isolated".into())].into()),
+            },
+        }).await;
+        server.await.unwrap();
+        assert_eq!(page.js.as_mut().unwrap().evaluate("globalThis.__continued").unwrap(),
+            serde_json::json!("http://127.0.0.1:9/app/main.js"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn module_interception_failure_does_not_run_the_module() {
+        let (mut page, seen) = navigate_with_modules("module-interception-fail", |path| match path {
+            "/app/" => fulfilled("text/html", MODULE_DOCUMENT),
+            _ => obscura_js::ops::InterceptResolution::Fail { reason: "Aborted".into() },
+        }).await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(page.js.as_mut().unwrap().evaluate("typeof globalThis.__modules").unwrap(),
+            serde_json::json!("undefined"));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn parser_script_interception_continues_with_request_local_overrides() {
         assert_parser_script_request_overrides(false).await;
