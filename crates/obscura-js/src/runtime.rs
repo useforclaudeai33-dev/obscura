@@ -25649,7 +25649,7 @@ mod tests {
             }
         "#).unwrap();
         for _ in 0..2 { sweep_and_collect_nodes(&mut rt).await; }
-        assert_eq!(rt.evaluate("removed.filter(ref => ref.deref()).length").unwrap(), serde_json::json!(0));
+        assert_eq!(rt.evaluate("removed.every(ref => ref.deref() === undefined)").unwrap(), serde_json::json!(true));
         let settled = rt.state.borrow().dom.as_ref().unwrap().len();
         for _ in 0..3 { sweep_and_collect_nodes(&mut rt).await; }
         let later = rt.state.borrow().dom.as_ref().unwrap().len();
@@ -25670,7 +25670,7 @@ mod tests {
             sizes.push(rt.state.borrow().dom.as_ref().unwrap().len());
         }
         assert!(sizes[3] < sizes[0] + 200, "replaced markup accumulated: {sizes:?}");
-        assert_eq!(rt.evaluate("document.querySelectorAll('#log b').length").unwrap(), serde_json::json!(20));
+        assert_eq!(rt.evaluate("document.querySelectorAll('#log b').length === 20").unwrap(), serde_json::json!(true));
     }
 
     /// Holding any one node of a detached tree keeps the whole tree, with the
