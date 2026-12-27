@@ -5359,7 +5359,7 @@ async fn fetch_url_inner(
         } else {
             None
         };
-        let document_url = (resource_type == ResourceType::Script)
+        let document_url = matches!(resource_type, ResourceType::Script | ResourceType::Fetch | ResourceType::Xhr)
             .then(|| script_document_url(&gs.url, gs.about_base_url.as_deref())).flatten();
         (
             jar,
