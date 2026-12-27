@@ -25616,6 +25616,140 @@ mod tests {
         assert!(!rt.has_pending_network_requests());
     }
 
+    /// Enough unrelated DOM churn for a node cache sweep, the microtask that
+    /// runs it, then a full collection.
+    async fn sweep_and_collect_nodes(rt: &mut ObscuraJsRuntime) {
+        for _ in 0..2 {
+            rt.execute_script("node-churn", r#"
+                for (let i = 0; i < 2000; i++) {
+                    const node = document.createElement('i');
+                    document.body.appendChild(node);
+                    node.remove();
+                }
+            "#).unwrap();
+            rt.run_event_loop().await.unwrap();
+            rt.runtime().v8_isolate().clear_kept_objects();
+            rt.collect_garbage();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn removed_nodes_are_collected_with_their_native_nodes() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("removed-nodes", r#"
+            globalThis.removed = [];
+            for (let i = 0; i < 20; i++) {
+                const panel = document.createElement('div');
+                panel.innerHTML = '<p><button>x</button></p>';
+                panel.payload = new ArrayBuffer(1024);
+                panel.querySelector('button').addEventListener('click', () => panel.payload);
+                document.body.appendChild(panel);
+                removed.push(new WeakRef(panel));
+                if (i % 2) panel.remove(); else document.body.innerHTML = '';
+            }
+        "#).unwrap();
+        for _ in 0..2 { sweep_and_collect_nodes(&mut rt).await; }
+        assert_eq!(rt.evaluate("removed.filter(ref => ref.deref()).length").unwrap(), serde_json::json!(0));
+        let settled = rt.state.borrow().dom.as_ref().unwrap().len();
+        for _ in 0..3 { sweep_and_collect_nodes(&mut rt).await; }
+        let later = rt.state.borrow().dom.as_ref().unwrap().len();
+        assert!(later <= settled + 100, "native nodes grew from {settled} to {later}");
+        assert!(later < 5_000, "{later} native nodes are left of an empty page");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn markup_script_never_touched_is_released_when_replaced() {
+        let mut rt = setup_runtime("<html><body><div id='log'></div></body></html>");
+        let mut sizes = Vec::new();
+        for _ in 0..4 {
+            rt.execute_script("replace-markup", r#"
+                for (let i = 0; i < 100; i++)
+                    document.getElementById('log').innerHTML = '<p>a<b>b</b></p>'.repeat(20);
+            "#).unwrap();
+            sweep_and_collect_nodes(&mut rt).await;
+            sizes.push(rt.state.borrow().dom.as_ref().unwrap().len());
+        }
+        assert!(sizes[3] < sizes[0] + 200, "replaced markup accumulated: {sizes:?}");
+        assert_eq!(rt.evaluate("document.querySelectorAll('#log b').length").unwrap(), serde_json::json!(20));
+    }
+
+    /// Holding any one node of a detached tree keeps the whole tree, with the
+    /// listeners and properties script put on the other nodes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn detached_trees_keep_wrapper_state_while_any_node_is_held() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("detached-state", r#"
+            globalThis.clicks = [];
+            const button = (name) => {
+                const node = document.createElement('button');
+                node.mark = name;
+                node.addEventListener('click', () => clicks.push(name));
+                return node;
+            };
+            const wrapped = (child) => {
+                const parent = document.createElement('div');
+                parent.appendChild(child);
+                document.body.appendChild(parent);
+                return parent;
+            };
+            (() => {
+                globalThis.byParent = wrapped(button('parent'));
+                byParent.remove();
+                globalThis.byChild = button('child');
+                const outer = wrapped(byChild);
+                outer.mark = 'outer';
+                outer.remove();
+                const listed = wrapped(button('list'));
+                globalThis.byList = listed.childNodes;
+                listed.remove();
+                const host = wrapped(button('light'));
+                host.mark = 'host';
+                globalThis.byShadow = host.attachShadow({mode: 'closed'}).appendChild(document.createElement('i'));
+                host.remove();
+                const template = document.createElement('template');
+                template.content.appendChild(button('template'));
+                globalThis.byTemplate = wrapped(template);
+                byTemplate.remove();
+            })();
+        "#).unwrap();
+        for _ in 0..2 { sweep_and_collect_nodes(&mut rt).await; }
+        assert_eq!(rt.evaluate(r#"(() => {
+            const host = byShadow.getRootNode().host;
+            const inert = byTemplate.firstChild.content.firstChild;
+            for (const node of [byParent.firstChild, byChild, byList[0], host.firstChild, inert]) node.click();
+            return [clicks.join(), byParent.firstChild.mark, byChild.parentNode.mark, host.mark, byList.length];
+        })()"#).unwrap(), serde_json::json!(["parent,child,list,light,template", "parent", "outer", "host", 1]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reattached_trees_survive_collection_before_the_next_sweep() {
+        let mut rt = setup_runtime("<html><body><main></main></body></html>");
+        rt.execute_script("detach", r#"(() => {
+            const child = document.createElement('button');
+            child.id = 'again';
+            child.mark = 'kept';
+            child.addEventListener('click', () => { globalThis.clicked = true; });
+            globalThis.held = document.createElement('div');
+            held.appendChild(child);
+            document.body.appendChild(held);
+            held.remove();
+        })()"#).unwrap();
+        sweep_and_collect_nodes(&mut rt).await;
+        rt.execute_script("reattach", "document.querySelector('main').appendChild(held); held = null;").unwrap();
+        rt.run_event_loop().await.unwrap();
+        rt.runtime().v8_isolate().clear_kept_objects();
+        rt.collect_garbage();
+        let read = r#"(() => {
+            globalThis.clicked = false;
+            const node = document.getElementById('again');
+            node.click();
+            return [node.mark, clicked];
+        })()"#;
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["kept", true]));
+        sweep_and_collect_nodes(&mut rt).await;
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["kept", true]));
+    }
+
     #[test]
     fn request_following_signals_are_collectible_without_observers() {
         let mut rt = setup_runtime("<html><body></body></html>");

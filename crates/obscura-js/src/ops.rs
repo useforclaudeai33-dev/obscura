@@ -2925,6 +2925,66 @@ fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
     .map_or(-1, |id| id.index() as i32)
 }
 
+/// The state of exactly this realm. Unlike `frame_state` a retired frame does
+/// not fall back to the page: its node ids mean nothing in the page's document.
+fn own_frame_state(state: &OpState, frame_id: u32) -> Option<SharedState> {
+    if frame_id == 0 { return Some(frame_state(state, 0)); }
+    state.try_borrow::<Rc<RefCell<RealmStates>>>()?.borrow().by_frame_id(frame_id)
+}
+
+fn node_ids(bytes: &[u8]) -> Vec<NodeId> {
+    bytes.chunks_exact(4)
+        .map(|id| NodeId::new(u32::from_ne_bytes([id[0], id[1], id[2], id[3]])))
+        .collect()
+}
+
+/// Replace each node id in `ids` with the root of the detached tree holding it,
+/// or `u32::MAX` when the document does. `false` leaves `ids` untouched.
+#[op2(fast)]
+fn op_dom_detached_roots(state: &OpState, #[buffer] ids: &mut [u8], frame_id: u32) -> bool {
+    let Some(shared) = own_frame_state(state, frame_id) else { return false };
+    let gs = shared.borrow();
+    let Some(dom) = gs.dom.as_ref() else { return false };
+    let roots = dom.detached_tree_roots(&node_ids(ids));
+    for (id, root) in ids.chunks_exact_mut(4).zip(roots) {
+        id.copy_from_slice(&root.map_or(u32::MAX, NodeId::raw).to_ne_bytes());
+    }
+    true
+}
+
+/// Free detached trees whose last wrapper was collected. `unused` names nodes
+/// of such trees and `live` the roots of trees that still have a wrapper.
+#[op2(fast)]
+fn op_dom_release_detached(
+    state: &OpState, #[buffer] unused: &[u8], #[buffer] live: &[u8], frame_id: u32,
+) {
+    let Some(shared) = own_frame_state(state, frame_id) else { return };
+    let released = {
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else { return };
+        // An open document.write() stream keeps ids of nodes it is building.
+        if gs.write_stream.borrow().is_some() { return; }
+        let mut live: std::collections::HashSet<NodeId> = node_ids(live).into_iter().collect();
+        if let Some(script) = gs.current_script {
+            live.extend(dom.detached_tree_roots(&[script]).into_iter().flatten());
+        }
+        let released = dom.release_detached_trees(&node_ids(unused), &live);
+        let mut started = gs.already_started_scripts.borrow_mut();
+        for id in &released { started.remove(id); }
+        released
+    };
+    #[cfg(feature = "render")]
+    if !released.is_empty() {
+        let mut gs = shared.borrow_mut();
+        for id in &released {
+            gs.canvas_surfaces.remove(id);
+            gs.element_scroll_offsets.remove(id);
+        }
+    }
+    #[cfg(not(feature = "render"))]
+    drop(released);
+}
+
 /// `op_dom`'s "text_content" without the JSON round trip.
 #[op2]
 #[string]
@@ -3834,10 +3894,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 _ => return "false".into(),
             };
             let target = NodeId::new(nid);
-            let children = dom.children(target);
-            for child in children {
-                dom.detach(child);
-            }
+            dom.discard_children(target);
             if !arg2.is_empty() {
                 let context_name = dom
                     .with_node(target, |node| match &node.data {
@@ -3864,9 +3921,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             };
             let target = NodeId::new(nid);
             let (context_name, html) = fragment_context_and_html(&arg2);
-            for child in dom.children(target) {
-                dom.detach(child);
-            }
+            dom.discard_children(target);
             if !html.is_empty() {
                 let fragment = obscura_dom::parse_fragment_with_context(html, context_name);
                 let import_root = fragment.fragment_root();
@@ -3887,9 +3942,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             };
             let target = NodeId::new(nid);
             let (context_name, html) = fragment_context_and_html(&arg2);
-            for child in dom.children(target) {
-                dom.detach(child);
-            }
+            dom.discard_children(target);
             if !html.is_empty() {
                 let fragment = obscura_dom::parse_fragment_with_context(html, context_name);
                 let import_root = fragment.fragment_root();
@@ -10024,6 +10077,8 @@ pub fn build_extension() -> Extension {
         op_dom(),
         op_dom_mutation_generation(),
         op_dom_link(),
+        op_dom_detached_roots(),
+        op_dom_release_detached(),
         op_dom_text_content(),
         op_dom_contains(),
         op_form_owner(),

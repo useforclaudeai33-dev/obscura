@@ -322,6 +322,12 @@ struct NodeAllocationGenerations {
 pub(crate) struct DomTreeInner {
     pub(crate) nodes: Vec<Option<Node>>,
     pub(crate) free_list: Vec<u32>,
+    /// Slots emptied by `release_detached_trees`. Their ids are never handed
+    /// out again, so an id a caller kept can only miss, not name another node.
+    retired_slots: usize,
+    /// Children dropped by an innerHTML-style replacement. Script may never
+    /// have seen them, so nothing else would report them as unused.
+    discarded: Vec<NodeId>,
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
@@ -373,6 +379,8 @@ impl DomTree {
             inner: RefCell::new(DomTreeInner {
                 nodes: vec![Some(doc_node)],
                 free_list: Vec::new(),
+                retired_slots: 0,
+                discarded: Vec::new(),
                 node_generations: None,
                 document: NodeId(0),
                 id_index: HashMap::new(),
@@ -1383,19 +1391,29 @@ impl DomTree {
             return;
         }
         self.detach(node_id);
+        self.free_nodes(nodes_to_remove, true);
+    }
+
+    /// Empty the arena slots of a complete, already detached set of nodes.
+    /// `reuse` puts the slots back on the free list.
+    fn free_nodes(&self, nodes_to_remove: Vec<NodeId>, reuse: bool) {
         let mut inner = self.borrow_inner_mut();
 
         let mut ids_to_remove = Vec::new();
         for &id in &nodes_to_remove {
             if let Some(Some(node)) = inner.nodes.get(id.index()) {
                 if let Some(id_val) = node.get_attribute("id") {
-                    ids_to_remove.push(id_val.to_string());
+                    ids_to_remove.push((id_val.to_string(), id));
                 }
             }
         }
 
-        for id_str in ids_to_remove {
-            inner.id_index.remove(&id_str);
+        for (id_str, id) in ids_to_remove {
+            // A node released long after it left the document must not take
+            // away the index entry of the element that has its id now.
+            if reuse || inner.id_index.get(&id_str) == Some(&id) {
+                inner.id_index.remove(&id_str);
+            }
         }
 
         // Remove both directions before freeing any arena slot. Otherwise a
@@ -1428,9 +1446,103 @@ impl DomTree {
                     metadata.parser_started_scripts.remove(&id);
                 }
                 inner.nodes[id.index()] = None;
-                inner.free_list.push(id.0);
+                if reuse {
+                    inner.free_list.push(id.0);
+                } else {
+                    inner.retired_slots += 1;
+                    inner.external_stylesheets.remove(&id);
+                    inner.external_font_owners.remove(&id);
+                    if inner.hovered == Some(id) { inner.hovered = None; }
+                    if inner.focused == Some(id) { inner.focused = None; }
+                }
             }
         }
+    }
+
+    /// Detach every child of `parent` for a wholesale replacement, and remember
+    /// them as candidates for `release_detached_trees`.
+    pub fn discard_children(&self, parent: NodeId) {
+        for child in self.children(parent) {
+            self.detach(child);
+            self.borrow_inner_mut().discarded.push(child);
+        }
+    }
+
+    /// For each node, the root of the detached tree that keeps it reachable, or
+    /// `None` when the document does. A shadow root belongs to its host's tree
+    /// and template contents to their template's: script that holds any member
+    /// can walk to all the others.
+    pub fn detached_tree_roots(&self, nodes: &[NodeId]) -> Vec<Option<NodeId>> {
+        let inner = self.inner.borrow();
+        let mut template_owners = HashMap::new();
+        if inner.element_names.contains(&LocalName::from("template")) {
+            for node in inner.nodes.iter().flatten() {
+                if let NodeData::Element { template_contents: Some(contents), .. } = &node.data {
+                    template_owners.insert(*contents, node.id);
+                }
+            }
+        }
+        let mut known: HashMap<NodeId, Option<NodeId>> = HashMap::new();
+        known.insert(inner.document, None);
+        let mut path = Vec::new();
+        nodes.iter().map(|&start| {
+            path.clear();
+            let mut current = start;
+            let root = loop {
+                if let Some(&root) = known.get(&current) { break root; }
+                path.push(current);
+                // A malformed cycle is reported as in use rather than walked forever.
+                if path.len() > inner.nodes.len() + 1 { break None; }
+                let owner = inner.nodes.get(current.index()).and_then(Option::as_ref)
+                    .and_then(|node| node.parent)
+                    .or_else(|| inner.shadow_roots.get(&current).map(|shadow| shadow.host))
+                    .or_else(|| template_owners.get(&current).copied());
+                match owner {
+                    Some(owner) => current = owner,
+                    None => break Some(current),
+                }
+            };
+            for &node in &path { known.insert(node, root); }
+            root
+        }).collect()
+    }
+
+    /// Free the detached trees containing `unused` nodes, plus discarded
+    /// children, unless the tree's root is in `live_roots`. The caller vouches
+    /// that nothing refers to any node of a tree it does not list as live.
+    /// Returns every node freed.
+    pub fn release_detached_trees(&self, unused: &[NodeId], live_roots: &HashSet<NodeId>) -> Vec<NodeId> {
+        let mut candidates = std::mem::take(&mut self.inner.borrow_mut().discarded);
+        let discarded = candidates.len();
+        candidates.extend_from_slice(unused);
+        if candidates.is_empty() { return Vec::new(); }
+        let mut roots = Vec::new();
+        let mut seen = HashSet::new();
+        let mut still_held = Vec::new();
+        for (index, root) in self.detached_tree_roots(&candidates).into_iter().enumerate() {
+            let Some(root) = root else { continue };
+            if live_roots.contains(&root) {
+                if index < discarded { still_held.push(candidates[index]); }
+            } else if seen.insert(root) {
+                roots.push(root);
+            }
+        }
+        let mut released = Vec::new();
+        let mut owned = HashSet::new();
+        while let Some(root) = roots.pop() {
+            for id in self.inclusive_owned_subtrees(root) {
+                if !owned.insert(id) { continue; }
+                released.push(id);
+                let contents = self.with_node(id, |node| match &node.data {
+                    NodeData::Element { template_contents, .. } => *template_contents,
+                    _ => None,
+                }).flatten();
+                roots.extend(contents);
+            }
+        }
+        if !released.is_empty() { self.free_nodes(released.clone(), false); }
+        self.inner.borrow_mut().discarded = still_held;
+        released
     }
 
     /// Collect an ordinary subtree plus every shadow tree owned by a host in
@@ -2437,7 +2549,7 @@ impl DomTree {
 
     pub fn len(&self) -> usize {
         let inner = self.inner.borrow();
-        inner.nodes.len() - inner.free_list.len()
+        inner.nodes.len() - inner.free_list.len() - inner.retired_slots
     }
 
     // Number of node slots (live plus freed), i.e. the same upper bound
@@ -2931,6 +3043,61 @@ mod tests {
         }
         assert!(started.elapsed() < std::time::Duration::from_millis(500),
             "repeated live-node counts scanned the arena: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn releasing_detached_trees_spares_live_ones_and_never_reuses_ids() {
+        let tree = DomTree::new();
+        let kept = element(&tree, "div");
+        tree.append_child(tree.document(), kept);
+        let build = || {
+            let host = element(&tree, "x-card");
+            let shadow = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+            let template = element(&tree, "template");
+            tree.append_child(shadow, template);
+            let contents = tree.template_contents(template).unwrap();
+            let inner = element(&tree, "span");
+            tree.append_child(contents, inner);
+            (host, inner)
+        };
+        let (attached, attached_inner) = build();
+        tree.append_child(kept, attached);
+        let (held, held_inner) = build();
+        let (unused, unused_inner) = build();
+
+        assert_eq!(tree.detached_tree_roots(&[kept, attached_inner, held_inner, unused_inner]),
+            [None, None, Some(held), Some(unused)]);
+        let before = tree.len();
+        let live = HashSet::from([held]);
+        let freed = tree.release_detached_trees(&[kept, attached_inner, held_inner, unused_inner], &live);
+        assert_eq!(freed.len(), 5);
+        assert_eq!(tree.len(), before - 5);
+        for id in [kept, attached, attached_inner, held, held_inner] {
+            assert!(tree.get_node(id).is_some());
+        }
+        assert!(tree.get_node(unused).is_none() && tree.get_node(unused_inner).is_none());
+        assert!(tree.release_detached_trees(&[unused_inner], &live).is_empty());
+        assert_eq!(tree.len(), before - 5, "a repeated release must not count twice");
+        assert!(!freed.contains(&element(&tree, "p")), "a released id must never name another node");
+    }
+
+    #[test]
+    fn discarded_children_are_released_once_nothing_holds_them() {
+        let tree = DomTree::new();
+        let parent = element(&tree, "div");
+        tree.append_child(tree.document(), parent);
+        let [held, unused, moved] = std::array::from_fn(|_| {
+            let child = element(&tree, "p");
+            tree.append_child(parent, child);
+            child
+        });
+        tree.discard_children(parent);
+        assert!(tree.children(parent).is_empty());
+        tree.append_child(parent, moved);
+        assert_eq!(tree.release_detached_trees(&[], &HashSet::from([held])), [unused]);
+        assert_eq!(tree.release_detached_trees(&[], &HashSet::new()), [held]);
+        assert!(tree.release_detached_trees(&[], &HashSet::new()).is_empty());
+        assert_eq!(tree.children(parent), [moved]);
     }
 
     #[test]

@@ -203,6 +203,10 @@ const _dom = (cmd, a1, a2) => {
   // not make JS believe a move happened.
   if (result === "true" && _DOM_TREE_MUTATION_COMMANDS.has(cmd)) {
     _treeMutationEpoch++;
+    // The move may have attached a tree the cache holds weakly.
+    _retainNode(+a1);
+    _retainNode(+a2);
+    _noteNodeChurn();
     // HTML removal steps reset the focused area to the viewport without
     // dispatching blur/change events. Cover native replacement paths too.
     const focused = globalThis.__obscura_focused;
@@ -3178,11 +3182,11 @@ class Node {
       const member = _documentRealmMember(this, 'childNodes');
       if (member) return Reflect.apply(member, this, []);
     }
-    if (#childList in this) return this.#childList = _newChildNodes(nid);
+    if (#childList in this) return this.#childList = _newChildNodes(nid, this);
     // Indexed platform objects such as selects expose a proxy around the Node.
     const existing = _childListGet(_proxyChildLists, this);
     if (existing) return existing;
-    const list = _newChildNodes(nid);
+    const list = _newChildNodes(nid, this);
     _childListSet(_proxyChildLists, this, list);
     return list;
   }
@@ -7635,8 +7639,126 @@ class DocumentType extends Node {
   }
 }
 
-const _cache = new Map();
-const _nodeCacheGet = Map.prototype.get.bind(_cache);
+// Node id -> wrapper. A wrapper carries state the native node does not have
+// (listeners, expandos, canvas pixels), so while script can still reach a node
+// its wrapper must survive. The document reaches every node in it: those are
+// held strongly. A detached tree is reachable only through one of its own
+// wrappers, and from any of them script can walk to all the others. So a sweep
+// moves a detached tree's wrappers to weak references and ties them together:
+// they live and die as one.
+const _strongNodes = new Map();
+const _weakNodes = new Map();
+// Wrapper -> every wrapper of its detached tree, at the last sweep.
+const _nodeTrees = new WeakMap();
+// Bound now: page script may replace the prototype methods later.
+const _strongGet = Map.prototype.get.bind(_strongNodes);
+const _strongSet = Map.prototype.set.bind(_strongNodes);
+const _strongDelete = Map.prototype.delete.bind(_strongNodes);
+const _strongEach = Map.prototype.forEach.bind(_strongNodes);
+const _weakGet = Map.prototype.get.bind(_weakNodes);
+const _weakSet = Map.prototype.set.bind(_weakNodes);
+const _weakDelete = Map.prototype.delete.bind(_weakNodes);
+const _weakEach = Map.prototype.forEach.bind(_weakNodes);
+const _nodeTreeSet = WeakMap.prototype.set.bind(_nodeTrees);
+const _nodeTreeDelete = WeakMap.prototype.delete.bind(_nodeTrees);
+const _formStateForget = Set.prototype.delete.bind(_formStateLoaded);
+const _NodeRef = WeakRef, _NodeIds = Uint32Array, _NodeIdBytes = Uint8Array;
+const _nodeDeref = Function.prototype.call.bind(WeakRef.prototype.deref);
+const _nodeIdBytes = (ids) => new _NodeIdBytes(ids.buffer);
+const _MIN_NODE_CHURN = 256;
+let _nodeChurn = 0, _nodeSweepAt = _MIN_NODE_CHURN, _nodeSweepQueued = false;
+
+function _weakNode(nid) {
+  const ref = _weakGet(nid);
+  return ref === undefined ? undefined : _nodeDeref(ref);
+}
+const _nodeCacheGet = (nid) => {
+  const node = _strongGet(nid);
+  return node !== undefined ? node : _weakNode(nid);
+};
+const _cache = {
+  get: _nodeCacheGet,
+  has(nid) { return _nodeCacheGet(nid) !== undefined; },
+  set(nid, node) {
+    _strongSet(nid, node);
+    _weakDelete(nid);
+    _noteNodeChurn();
+  },
+};
+function _retainNode(nid) {
+  const node = _weakNode(nid);
+  if (node === undefined) return;
+  _strongSet(nid, node);
+  _weakDelete(nid);
+}
+// Sweeping costs time proportional to the cache, so wait for proportional
+// churn. It runs as a microtask: no DOM algorithm is then part way through
+// with a node id that has no wrapper yet.
+function _noteNodeChurn() {
+  if (++_nodeChurn < _nodeSweepAt || _nodeSweepQueued) return;
+  _nodeSweepQueued = true;
+  _queueNodeSweep();
+}
+async function _queueNodeSweep() {
+  await undefined;
+  try { _sweepNodes(); }
+  catch (_error) {}
+  finally { _nodeSweepQueued = false; }
+}
+function _sweepNodes() {
+  const nodes = [], nids = [];
+  let count = 0;
+  _strongEach((node, nid) => { nodes[count] = node; nids[count++] = nid; });
+  const strong = count;
+  _weakEach((ref, nid) => { nodes[count] = _nodeDeref(ref); nids[count++] = nid; });
+  _nodeChurn = 0;
+  _nodeSweepAt = Math.max(_MIN_NODE_CHURN, count >>> 2);
+  const roots = new _NodeIds(count);
+  for (let i = 0; i < count; i++) roots[i] = nids[i];
+  if (!__obscuraCore.ops.op_dom_detached_roots(_nodeIdBytes(roots), _realmFrameId)) return;
+  const trees = { __proto__: null }, liveRoots = [];
+  for (let i = 0; i < count; i++) {
+    const node = nodes[i], nid = nids[i], root = roots[i];
+    if (node === undefined) continue;
+    if (root === 0xFFFFFFFF) {
+      if (i >= strong) { _strongSet(nid, node); _weakDelete(nid); }
+      _nodeTreeDelete(node);
+      continue;
+    }
+    const tree = trees[root];
+    if (tree) tree[tree.length] = node;
+    else { trees[root] = [node]; liveRoots[liveRoots.length] = root; }
+    // A live child frame or an image still loading reports back to its element.
+    if (node._frameId || node._imageQueued) {
+      if (i >= strong) { _strongSet(nid, node); _weakDelete(nid); }
+    } else if (i < strong) {
+      _weakSet(nid, new _NodeRef(node));
+      _strongDelete(nid);
+    }
+  }
+  for (let i = 0; i < liveRoots.length; i++) {
+    const tree = trees[liveRoots[i]];
+    for (let j = 0; j < tree.length; j++) _nodeTreeSet(tree[j], tree);
+  }
+  // A tree none of whose wrappers survived cannot be reached again: release
+  // the native nodes as well.
+  const unused = [];
+  for (let i = strong; i < count; i++) {
+    if (nodes[i] !== undefined) continue;
+    const nid = nids[i];
+    _weakDelete(nid);
+    if (roots[i] === 0xFFFFFFFF || trees[roots[i]]) continue;
+    unused[unused.length] = nid;
+    delete _formValues[nid];
+    delete _formChecked[nid];
+    delete _formIndeterminate[nid];
+    _formStateForget(nid);
+  }
+  const unusedIds = new _NodeIds(unused.length), liveIds = new _NodeIds(liveRoots.length);
+  for (let i = 0; i < unused.length; i++) unusedIds[i] = unused[i];
+  for (let i = 0; i < liveRoots.length; i++) liveIds[i] = liveRoots[i];
+  __obscuraCore.ops.op_dom_release_detached(_nodeIdBytes(unusedIds), _nodeIdBytes(liveIds), _realmFrameId);
+}
 
 class TextTrackCue {
   constructor(startTime, endTime, text) {
@@ -16599,6 +16721,7 @@ function _nodeList(els) {
 // childNodes has stable identity and stays live across native and script edits.
 const _proxyChildLists = new WeakMap();
 const _childListOwner = new WeakMap();
+const _childListNodes = new WeakMap();
 const _childListGet = Function.prototype.call.bind(WeakMap.prototype.get);
 const _childListSet = Function.prototype.call.bind(WeakMap.prototype.set);
 const _childListIndex = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key) && +key < 4294967295;
@@ -16649,11 +16772,13 @@ const _childListHandler = {
   },
   preventExtensions() { return false; },
 };
-function _newChildNodes(nid) {
+function _newChildNodes(nid, node) {
   const owner = nid ?? null;
   const target = _constructChildList(_ChildListTarget, [owner], _nativeNodeList);
   const list = new Proxy(target, _childListHandler);
   _childListSet(_childListOwner, list, owner);
+  // The list names its owner by id only; keep the owner alive with it.
+  if (node) _childListSet(_childListNodes, list, node);
   return list;
 }
 
