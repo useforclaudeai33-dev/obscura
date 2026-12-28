@@ -900,7 +900,7 @@ mod tests {
                 let body = record[at + 4..at + 4 + length].to_vec();
                 match kind {
                     10 => groups = body.chunks(2).skip(1).filter(|pair| !grease(u16::from_be_bytes([pair[0], pair[1]]))).flatten().copied().collect(),
-                    13 => signatures = body,
+                    13 => signatures = body.chunks(2).skip(1).filter(|pair| !grease(u16::from_be_bytes([pair[0], pair[1]]))).flatten().copied().collect(),
                     16 => alpn = body,
                     _ => {}
                 }
