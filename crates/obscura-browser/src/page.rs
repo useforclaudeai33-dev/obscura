@@ -1622,9 +1622,11 @@ impl Page {
             };
             // Discover author scripts before preload code can mutate the frame
             // DOM, preserving the existing preparation order.
+            // An initial blank document has no parser scripts: whatever is in
+            // it was inserted by script, and fetches itself.
             let urls = match self.js.as_mut() {
-                Some(js) => realm.external_script_urls(js),
-                None => Vec::new(),
+                Some(js) if frame.url != "about:blank" => realm.external_script_urls(js),
+                _ => Vec::new(),
             };
 
             if let Some(js) = self.js.as_mut() {
@@ -1666,9 +1668,10 @@ impl Page {
             });
         }
 
-        while let Some((frame_id, url)) = self.pending_frame_work.front().and_then(|pending| {
+        while let Some((frame_id, frame_url, url)) = self.pending_frame_work.front().and_then(|pending| {
             let PendingFrameWork::Attached {
                 frame_id,
+                frame_url,
                 urls,
                 next_url,
                 ..
@@ -1676,12 +1679,17 @@ impl Page {
             else {
                 return None;
             };
-            urls.get(*next_url).cloned().map(|url| (*frame_id, url))
+            urls.get(*next_url).cloned().map(|url| (*frame_id, frame_url.clone(), url))
         }) {
             let source = if self.should_block_url(&url) {
                 None
             } else if let Ok(parsed) = Url::parse(&url) {
-                match self.do_fetch(&parsed).await {
+                // `about:srcdoc` has no origin of its own to fetch from.
+                let initiator = Url::parse(&frame_url).ok()
+                    .filter(|url| matches!(url.scheme(), "http" | "https"))
+                    .or_else(|| self.url.clone())
+                    .unwrap_or_else(|| parsed.clone());
+                match self.fetch_script(&parsed, &initiator).await {
                     Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
                     Err(error) => {
                         tracing::warn!("frame script {} failed: {}", url, error);
@@ -2370,6 +2378,43 @@ impl Page {
             return client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await;
         }
         self.http_client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await
+    }
+
+    /// Fetch a `<script src>` with the transport every other request of the
+    /// page uses, so its headers, cookies and TLS handshake match theirs.
+    async fn fetch_script(&self, url: &Url, initiator: &Url) -> Result<Response, ObscuraNetError> {
+        let request = ResourceRequest::subresource(ResourceType::Script, initiator);
+        #[cfg(feature = "stealth")]
+        if let Some(stealth) = &self.stealth_client {
+            return stealth
+                .fetch_resource_with_callbacks(url, request, Some(&self.callbacks))
+                .await;
+        }
+        self.http_client
+            .fetch_resource_with_callbacks(url, request, Some(&self.callbacks))
+            .await
+    }
+
+    /// Run the outgoing document's `pagehide` work, then give the beacons and
+    /// keepalive requests it started a bounded time to be answered: they die
+    /// with the realm.
+    pub async fn leave_document(&mut self, navigating: bool) {
+        let Some(js) = &mut self.js else { return };
+        let budget = std::time::Duration::from_millis(1500);
+        let deadline = tokio::time::Instant::now() + budget;
+        let script = format!("globalThis.__obscura_firePageHide({navigating})");
+        if let Err(error) = js.evaluate_with_timeout(&script, budget) {
+            tracing::debug!("pagehide did not finish: {error}");
+            return;
+        }
+        while tokio::time::Instant::now() < deadline {
+            let pending = js.evaluate("globalThis.__obscura_exitRequests()");
+            if !pending.is_ok_and(|count| count.as_f64().is_some_and(|count| count > 0.0)) {
+                return;
+            }
+            let _ = js.run_event_loop_bounded(20).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
     }
 
     async fn do_fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -3097,8 +3142,6 @@ impl Page {
             );
             return (Vec::new(), true);
         }
-        let client = self.http_client.clone();
-        let page_callbacks = self.callbacks.clone();
         let script_initiator = self
             .url
             .clone()
@@ -3108,8 +3151,6 @@ impl Page {
             .iter()
             .enumerate()
             .map(|(order, (idx, nid, url))| {
-                let client = client.clone();
-                let cbs = page_callbacks.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
                 let idx = *idx;
@@ -3182,11 +3223,7 @@ impl Page {
                             },
                         ));
                     }
-                    let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
-                    match client
-                        .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
-                        .await
-                    {
+                    match page.fetch_script(&parsed, &initiator).await {
                         Ok(resp) => Some((
                             idx,
                             nid,
@@ -4588,6 +4625,7 @@ impl Page {
         }
 
         if url.scheme() == "about" {
+            self.leave_document(true).await;
             self.navigate_blank();
             self.referrer = referrer.to_string();
             self.init_js();
@@ -4692,6 +4730,9 @@ impl Page {
                 response.status, response.url
             )));
         }
+
+        // The new document is certain to commit, so the old one leaves now.
+        self.leave_document(true).await;
 
         // Honor the response charset: HTTP Content-Type → <meta charset> sniff
         // in the first 1KB → UTF-8 fallback. Without this, every non-UTF-8

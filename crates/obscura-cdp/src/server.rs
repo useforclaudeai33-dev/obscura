@@ -2880,6 +2880,7 @@ async fn handle_connection_ws(
 
         match msg {
             Message::Text(text) => {
+                let text = crate::util::replace_lone_surrogates(&text);
                 if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread, user_agent) {
                     let _ = reply_tx.send(resp);
                     if close {

@@ -221,7 +221,7 @@ pub async fn handle(
                 .get("targetId")
                 .and_then(|v| v.as_str())
                 .ok_or("targetId required")?;
-            close_target(ctx, target_id);
+            leave_and_close(ctx, target_id).await;
             Ok(json!({ "success": true }))
         }
         "setAutoAttach" => Ok(json!({})),
@@ -332,8 +332,16 @@ pub async fn handle(
     }
 }
 
+/// Close a target the way a user closes a tab: its document gets `pagehide`.
+pub(crate) async fn leave_and_close(ctx: &mut CdpContext, target_id: &str) {
+    if let Some(page) = ctx.get_page_mut(target_id) {
+        page.leave_document(false).await;
+    }
+    close_target(ctx, target_id);
+}
+
 /// Detach the target's sessions, announce destruction, and release its state.
-pub(crate) fn close_target(ctx: &mut CdpContext, target_id: &str) {
+fn close_target(ctx: &mut CdpContext, target_id: &str) {
     let mut sessions = ctx.sessions
         .iter()
         .filter(|(_, page_id)| page_id.as_str() == target_id)

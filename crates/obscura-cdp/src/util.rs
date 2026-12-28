@@ -44,6 +44,43 @@ pub(crate) fn object_id_literal(oid: &str) -> String {
     serde_json::to_string(oid).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// Replace `\uD800`-style escapes that have no partner with `\uFFFD`.
+///
+/// JSON lets a string carry half a surrogate pair and JavaScript clients send
+/// them (a value cut in the middle of an emoji), but `serde_json` rejects the
+/// whole message, which left the caller waiting for an answer that never came.
+pub(crate) fn replace_lone_surrogates(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let unit = |at: usize| -> Option<u16> {
+        let escape = bytes.get(at..at + 6)?;
+        if !escape.starts_with(b"\\u") || !escape[2..].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(&escape[2..]).ok()?, 16).ok()
+    };
+    let (mut out, mut copied, mut at) = (String::new(), 0, 0);
+    while let Some(offset) = bytes[at..].iter().position(|byte| *byte == b'\\') {
+        at += offset;
+        match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => at += 12,
+            Some(0xD800..=0xDFFF) => {
+                out.push_str(&text[copied..at]);
+                out.push_str("\\uFFFD");
+                at += 6;
+                copied = at;
+            }
+            Some(_) => at += 6,
+            // Any other escape is two bytes, `\\\\` included.
+            None => at = (at + 2).min(bytes.len()),
+        }
+    }
+    if copied == 0 {
+        return text.into();
+    }
+    out.push_str(&text[copied..]);
+    out.into()
+}
+
 /// Truncate `s` to at most `max` bytes, never splitting a UTF-8 character.
 ///
 /// `&s[..max]` panics when `max` lands inside a multi-byte character, and the
@@ -65,6 +102,28 @@ pub(crate) fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lone_surrogates_are_replaced_and_pairs_kept() {
+        for same in [
+            r#"{"v":"plain \"q\" \u00e9"}"#,
+            r#"{"v":"\ud83d\ude00"}"#,
+            // An escaped backslash followed by plain text is not an escape.
+            r#"{"v":"\\ud800"}"#,
+            "\\",
+            "\\u值值",
+        ] {
+            assert_eq!(replace_lone_surrogates(same), same);
+        }
+        for (sent, read) in [
+            (r#""a\ud800b""#, "a\u{fffd}b"),
+            (r#""\uDC00""#, "\u{fffd}"),
+            (r#""\ud800\ud83d\ude00""#, "\u{fffd}😀"),
+            (r#""值\ud83d""#, "值\u{fffd}"),
+        ] {
+            assert_eq!(serde_json::from_str::<String>(&replace_lone_surrogates(sent)).unwrap(), read);
+        }
+    }
 
     #[test]
     fn matches_plain_file_url() {

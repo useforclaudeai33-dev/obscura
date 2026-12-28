@@ -1549,7 +1549,7 @@ pub async fn handle(
                 });
                 return Ok(json!({}));
             }
-            crate::domains::target::close_target(ctx, &target_id);
+            crate::domains::target::leave_and_close(ctx, &target_id).await;
             Ok(json!({}))
         }
         "handleJavaScriptDialog" => {
@@ -1560,7 +1560,7 @@ pub async fn handle(
                 method: "Page.javascriptDialogClosed".into(), session_id: owner,
                 params: json!({"result": accept, "userInput": ""}),
             });
-            if accept { crate::domains::target::close_target(ctx, &target_id); }
+            if accept { crate::domains::target::leave_and_close(ctx, &target_id).await; }
             Ok(json!({}))
         }
         "stopLoading" => {

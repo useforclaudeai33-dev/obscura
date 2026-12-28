@@ -214,3 +214,40 @@ async fn stop_loading_cancels_background_resources_without_restarting_them() {
 async fn stop_loading_cancels_native_image_requests_and_decode_waiters() {
     assert_stop_loading_cancels_images(true).await;
 }
+
+/// Leaving a document delivers `pagehide`, waits for its beacon and keeps what
+/// the handler stored, for a closed target and for a navigation alike.
+#[tokio::test(flavor = "current_thread")]
+async fn leaving_a_document_sends_its_pagehide_beacon() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, requests) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let sent = sent.clone();
+            std::thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let size = stream.read(&mut request).unwrap_or(0);
+                let head = String::from_utf8_lossy(&request[..size]).lines().next().unwrap_or("").to_string();
+                let _ = sent.send(head);
+                let body = "<script>addEventListener('pagehide', () => { \
+                    localStorage.left = (localStorage.left || '') + location.pathname; \
+                    navigator.sendBeacon('/bye' + location.pathname); })</script>";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    let mut ctx = CdpContext::new_with_shared_context(std::sync::Arc::new(
+        obscura_browser::BrowserContext::with_storage_and_network("default".into(), None, false, None, None, true)));
+    let page_id = ctx.create_page();
+    let session = "leaving";
+    ctx.sessions.insert(session.into(), page_id.clone());
+    cdp(&mut ctx, 1, "Page.navigate", json!({"url": format!("{origin}/one")}), session).await;
+    cdp(&mut ctx, 2, "Page.navigate", json!({"url": format!("{origin}/two")}), session).await;
+    assert_eq!(ctx.get_page_mut(&page_id).unwrap().evaluate("localStorage.left"), json!("/one"));
+    cdp(&mut ctx, 3, "Target.closeTarget", json!({"targetId": page_id}), session).await;
+    let seen: Vec<String> = requests.try_iter().filter(|line| line.contains("/bye")).collect();
+    assert_eq!(seen, ["POST /bye/one HTTP/1.1", "POST /bye/two HTTP/1.1"]);
+}

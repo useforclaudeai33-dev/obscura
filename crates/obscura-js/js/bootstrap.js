@@ -21,7 +21,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_errors', '__obscura_init', '__obscura_hide_list',
     '__obscura_objects', '__obscura_oid', '__obscura_ua',
     '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
-    '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
+    '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_firePageHide', '__obscura_exitRequests', '__obscura_core_handoff',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
@@ -152,6 +152,8 @@ globalThis.dispatchEvent = function(event) {
 };
 
 let _domMutationEpoch = 0;
+let _sheetRevision = 0;
+let _pageHidden = false;
 let _treeMutationEpoch = 0;
 let _activeFontDemandSet = null;
 let _fontFaceIdentitySheets = null;
@@ -4463,6 +4465,16 @@ function _elementStyle(element) {
 }
 
 function _offsetReference(element, horizontal) {
+  if (typeof __obscuraCore.ops.op_computed_style !== 'function') {
+    if (!element.isConnected || element === document.documentElement || element === document.body
+        || !_hasBox(element) || _boxStyle(element).position === 'fixed') return null;
+    for (let ancestor = element.parentElement; ancestor && ancestor.tagName !== 'HTML'; ancestor = ancestor.parentElement) {
+      const style = _boxStyle(ancestor);
+      if (ancestor.tagName === 'BODY' || _positioned(style)
+          || style.display === 'table-cell' || style.display === 'table') return ancestor;
+    }
+    return document.body || null;
+  }
   if (!element.isConnected || element._renderBoxGeometry() === null) return null;
   // CSSOM View: null for the root element and the body element. Returning
   // document.body here made body.offsetParent === body, so the common
@@ -6387,18 +6399,16 @@ class Element extends Node {
     if (typeof __obscuraCore.ops.op_check_visibility === 'function') {
       return __obscuraCore.ops.op_check_visibility(this._nid | 0, checkOpacity, checkVisibilityCSS, _realmFrameId);
     }
+    if (!_hasBox(this) || _boxStyle(this).display === 'contents') return false;
     // Without the renderer, computed style only reflects inline declarations,
     // so read them directly and resolve inheritance of `visibility` here.
     let visibility = '';
     for (let el = this; el; el = el.parentElement || (el.parentNode && el.parentNode.host) || null) {
       const style = el.style;
       if (!style) continue;
-      const display = style.display;
-      if (display === 'none' || (el === this && display === 'contents')) return false;
       if (checkOpacity && style.opacity !== '' && parseFloat(style.opacity) <= 0) return false;
-      if (!visibility && style.visibility && style.visibility !== 'inherit') {
-        visibility = style.visibility;
-      }
+      const specified = checkVisibilityCSS && !visibility && _boxStyle(el).visibility;
+      if (specified && specified !== 'inherit') visibility = specified;
     }
     return !(checkVisibilityCSS && visibility && visibility !== 'visible');
   }
@@ -7046,8 +7056,8 @@ class Document extends Node {
     const nid = globalThis.__currentScriptNid || +_dom('document_current_script');
     return nid ? _wrapEl(+nid) : null;
   }
-  get hidden() { return false; }
-  get visibilityState() { return "visible"; }
+  get hidden() { return _pageHidden; }
+  get visibilityState() { return _pageHidden ? "hidden" : "visible"; }
   getElementById(id) {
     const method = _documentRealmMember(this, 'getElementById');
     if (method) return Reflect.apply(method, this, [id]);
@@ -9390,6 +9400,16 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
 // their request settles; a beacon that does not fit is refused with false.
 const _BEACON_BUDGET = 64 * 1024;
 let _beaconBytesInFlight = 0;
+// Beacons and keepalive fetches outlive their document. The host asks how many
+// are still unanswered before it drops the realm.
+let _exitRequests = 0;
+function _trackExitRequest(promise) {
+  _exitRequests++;
+  const settled = () => { _exitRequests--; };
+  promise.then(settled, settled);
+  return promise;
+}
+globalThis.__obscura_exitRequests = () => _exitRequests;
 function _sendBeacon(argumentCount, url, data) {
   const fail = message => new TypeError("Failed to execute 'sendBeacon' on 'Navigator': " + message);
   if (argumentCount < 1) throw fail('1 argument required, but only 0 present.');
@@ -9414,9 +9434,9 @@ function _sendBeacon(argumentCount, url, data) {
     type === 'application/x-www-form-urlencoded';
   _beaconBytesInFlight += body.byteLength;
   const settled = () => { _beaconBytesInFlight -= body.byteLength; };
-  _fetch(target.href, {
+  _trackExitRequest(_fetch(target.href, {
     method: 'POST', headers, body, credentials: 'include', mode: simple ? 'no-cors' : 'cors',
-  }).then(settled, settled);
+  })).then(settled, settled);
   return true;
 }
 
@@ -9547,7 +9567,11 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   }
   return response;
 });
-globalThis.fetch = (input, init = {}) => _fetch(input, init);
+globalThis.fetch = (input, init = {}) => {
+  const promise = _fetch(input, init);
+  const keepalive = init && init.keepalive !== undefined ? init.keepalive : input instanceof Request && input.keepalive;
+  return keepalive ? _trackExitRequest(promise) : promise;
+};
 
 if (typeof Headers === "undefined") {
   globalThis.Headers = class Headers {
@@ -11401,6 +11425,7 @@ class CSSStyleSheet extends StyleSheet {
     this._sourceText = text;
   }
   _setRules(rules) {
+    _sheetRevision++;
     for (const rule of this._rules) rule._parentStyleSheet = null;
     this._rules.splice(0, this._rules.length, ...rules);
     for (const rule of this._rules) rule._parentStyleSheet = this;
@@ -11410,6 +11435,7 @@ class CSSStyleSheet extends StyleSheet {
     // A rule change restyles like a DOM mutation: computed-style snapshots
     // taken before it must not be reused.
     _domMutationEpoch++;
+    _sheetRevision++;
     const state = _cssStyleSheetPrivate.get(this);
     if (state?.linked && this._ownerNode) {
       // ponytail: linked imports retain the existing whole-sheet write path;
@@ -12784,6 +12810,19 @@ globalThis.__obscura_fireBeforeUnload = function() {
   globalThis.__obscura_markTrusted(event);
   const allowed = _eventTargetDispatch(globalThis, event);
   return _hasStickyActivation && (!allowed || event.returnValue !== '');
+};
+// The outgoing document's last events, in the order Chrome fires them.
+// `unload` is left out: current Chrome no longer fires it by default.
+// ponytail: child frames are not told; no caller depends on it yet.
+globalThis.__obscura_firePageHide = function(navigating) {
+  if (_pageHidden) return;
+  if (navigating) globalThis.__obscura_fireBeforeUnload();
+  const event = new Event('pagehide', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'persisted', { value: false, enumerable: true });
+  _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(event));
+  _pageHidden = true;
+  const change = globalThis.__obscura_markTrusted(new Event('visibilitychange', { bubbles: true }));
+  _dispatchDomEvent(document, change);
 };
 _markNative(BeforeUnloadEvent);
 _markNative(Event);
@@ -21927,9 +21966,207 @@ function _lastMeasuredAt(root, x, y) {
     if (!element || !element.isConnected) { _measured.delete(nid); continue; }
     if (element.getRootNode() !== root || element.style?.pointerEvents === 'none') continue;
     const rect = Element.prototype.getBoundingClientRect.call(element);
-    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) found = element;
+    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom && _canBeHit(element)) found = element;
   }
   return found;
+}
+
+// Builds without the renderer keep no cascade, so nothing knows that a
+// stylesheet hid an element or stretched a dialog's backdrop over the page.
+// Resolve the few properties that decide it, for hit testing and visibility
+// only: getComputedStyle runs too often in page code to pay for selector
+// matching.
+const _BOX_PROPERTIES = new Set(['display', 'position', 'visibility', 'pointer-events', 'z-index',
+  'top', 'right', 'bottom', 'left', 'width', 'height']);
+const _boxRuleIndexes = new WeakMap();
+function _boxDeclarations(props) {
+  const out = [];
+  for (const name in props) {
+    if (name !== 'inset' && !_BOX_PROPERTIES.has(name)) continue;
+    const value = String(props[name]).toLowerCase();
+    const plain = value.replace(/\s*!\s*important\s*$/, '').trim();
+    const important = plain !== value.trim();
+    if (name !== 'inset') { out.push([name, plain, important]); continue; }
+    const [top, right = top, bottom = top, left = right] = plain.split(/\s+/);
+    out.push(['top', top, important], ['right', right, important], ['bottom', bottom, important], ['left', left, important]);
+  }
+  return out;
+}
+// [specificity, name the rightmost compound must carry]. Functional
+// pseudo-classes count their arguments, and :where() counts nothing.
+function _selectorShape(selector) {
+  const flat = selector.replace(/\\./g, 'x').replace(/(["']).*?\1/g, '');
+  let bare = '', depth = 0, start = 0, ids = 0, classes = 0, types = 0;
+  for (let i = 0; i < flat.length; i++) {
+    const ch = flat[i];
+    if (ch === '(' && depth++ === 0) start = i + 1;
+    else if (ch === ')' && depth > 0 && --depth === 0) {
+      const name = /:([\w-]+)$/.exec(bare)?.[1];
+      bare = bare.replace(/:[\w-]+$/, '');
+      if (name === 'is' || name === 'not' || name === 'has') {
+        const inner = Math.max(..._cssSplitCommas(flat.slice(start, i)).map(part => _selectorShape(part)[0]));
+        ids += Math.floor(inner / 1e6); classes += Math.floor(inner / 1e3) % 1e3; types += inner % 1e3;
+      } else if (name !== 'where') classes++;
+    } else if (depth === 0) bare += ch;
+  }
+  const attributes = bare.match(/\[[^\]]*\]/g) || [];
+  bare = bare.replace(/\[[^\]]*\]/g, '');
+  ids += (bare.match(/#[\w-]+/g) || []).length;
+  classes += attributes.length + (bare.match(/\.[\w-]+|:[\w-]+/g) || []).length;
+  types += (bare.match(/(^|[\s>+~])[a-z][\w-]*/gi) || []).length;
+  const last = selector.includes('\\') ? '' : bare.trim().split(/[\s>+~]+/).pop();
+  const key = /#[\w-]+/.exec(last)?.[0] || /\.[\w-]+/.exec(last)?.[0] || /^[a-z][\w-]*/i.exec(last)?.[0].toLowerCase() || '*';
+  return [ids * 1e6 + classes * 1e3 + types, key];
+}
+function _cssSplitCommas(text) { return _cssSplitTopLevel(text, ',') || [text]; }
+// A hit test always checks the sheets. Visibility reads can come in a burst
+// between mutations, so they reuse a check that is at most 250 ms old.
+function _boxRuleIndex(root, recheck) {
+  let index = _boxRuleIndexes.get(root);
+  const size = globalThis.innerWidth + 'x' + globalThis.innerHeight, now = Date.now();
+  if (index && index.size === size && index.revision === _sheetRevision
+      && (index.epoch === _domMutationEpoch || (!recheck && Math.abs(now - index.checked) < 250))) return index;
+  const sheets = [...new StyleSheetList(root)._sheets(), ...(root._adoptedStyleSheets || [])].filter(sheet => !sheet.disabled);
+  for (const sheet of sheets) sheet._refreshFromOwner();
+  if (index && index.size === size && index.revision === _sheetRevision
+      && index.sheets.length === sheets.length && sheets.every((sheet, i) => sheet === index.sheets[i])) {
+    index.epoch = _domMutationEpoch; index.checked = now;
+    return index;
+  }
+  index = { size, revision: _sheetRevision, epoch: _domMutationEpoch, checked: now, sheets, rules: new Map(), layers: [] };
+  let order = 0;
+  const walk = rules => {
+    for (const rule of rules) {
+      if (rule instanceof CSSMediaRule) { if (_evaluateMediaQueryList(rule.conditionText)) walk(rule._rules); continue; }
+      if (rule instanceof CSSGroupingRule) { walk(rule._rules); continue; }
+      if (!(rule instanceof CSSStyleRule)) continue;
+      const declarations = _boxDeclarations(rule._style._props);
+      if (!declarations.length) continue;
+      const layer = declarations.some(([name, value]) => name === 'position' && (value === 'fixed' || value === 'absolute'));
+      for (const selector of _cssSplitCommas(rule._selectorText)) {
+        if (selector.includes('::') || /:(before|after|first-line|first-letter)\b/.test(selector)) continue;
+        const [specificity, key] = _selectorShape(selector);
+        const entry = { selector, specificity, order: order++, declarations };
+        const bucket = index.rules.get(key);
+        if (bucket) bucket.push(entry); else index.rules.set(key, [entry]);
+        if (layer) index.layers.push(selector);
+      }
+    }
+  };
+  for (const sheet of sheets) {
+    const media = sheet._ownerNode?.getAttribute?.('media');
+    if (!media || _evaluateMediaQueryList(media)) walk(sheet._rules);
+  }
+  _boxRuleIndexes.set(root, index);
+  return index;
+}
+const _UNDISPLAYED_TAGS = new Set(['head', 'script', 'style', 'link', 'meta', 'title', 'template', 'noscript', 'datalist']);
+// The specified values of one element, before inheritance.
+const _boxStyles = new WeakMap();
+function _boxStyle(element, recheck = false) {
+  const root = element.getRootNode();
+  const index = _boxRuleIndex(root.nodeType === 9 || root instanceof ShadowRoot ? root : document, recheck);
+  const memo = _boxStyles.get(element);
+  if (memo && memo.index === index && memo.epoch === _domMutationEpoch) return memo.out;
+  const { rules } = index;
+  const won = Object.create(null);
+  const apply = (declarations, specificity, order) => {
+    for (const [name, value, important] of declarations) {
+      const rank = [important ? 1 : 0, specificity, order], held = won[name];
+      if (!held || (rank[0] - held.rank[0] || rank[1] - held.rank[1] || rank[2] - held.rank[2]) >= 0) won[name] = { value, rank };
+    }
+  };
+  const id = element.getAttribute('id');
+  const keys = ['*', element.localName, ...(id ? ['#' + id] : []), ...new Set((element.getAttribute('class') || '').split(/\s+/).filter(Boolean).map(name => '.' + name))];
+  for (const key of keys) {
+    for (const rule of rules.get(key) || []) {
+      if (_matchesNative(element, rule.selector)) apply(rule.declarations, rule.specificity, rule.order);
+    }
+  }
+  const inline = element.style;
+  if (inline) { inline._pull(); apply(_boxDeclarations(inline._props), Infinity, 0); }
+  const out = Object.create(null);
+  for (const name in won) out[name] = won[name].value;
+  if (!out.display && (_UNDISPLAYED_TAGS.has(element.localName) || element.hasAttribute('hidden'))) out.display = 'none';
+  _boxStyles.set(element, { index, epoch: _domMutationEpoch, out });
+  return out;
+}
+function _matchesNative(element, selector) {
+  try { return _dom('matches_selector', element._nid, selector) === 'true'; } catch (_) { return false; }
+}
+const _boxParent = element => element.assignedSlot || element.parentElement || (element.parentNode && element.parentNode.host) || null;
+function _hasBox(element, recheck) {
+  for (let el = element; el; el = _boxParent(el)) if (_boxStyle(el, recheck).display === 'none') return false;
+  return true;
+}
+// Whether a pointer can land on the element: it has a box, and the inherited
+// visibility and pointer-events allow it.
+function _canBeHit(element, recheck) {
+  let visibility = '', pointer = '';
+  for (let el = element; el; el = _boxParent(el)) {
+    const style = _boxStyle(el, recheck);
+    if (style.display === 'none') return false;
+    if (!visibility && style.visibility !== 'inherit') visibility = style.visibility || '';
+    if (!pointer && style['pointer-events'] !== 'inherit') pointer = style['pointer-events'] || '';
+  }
+  return visibility !== 'hidden' && visibility !== 'collapse' && pointer !== 'none';
+}
+const _positioned = style => !!style.position && style.position !== 'static';
+// A fixed or absolute box pinned to all four edges of the viewport.
+function _fillsViewport(element) {
+  const style = _boxStyle(element);
+  if (style.position !== 'fixed' && style.position !== 'absolute') return false;
+  const zero = value => /^[-+]?0*\.?0*(px|%|v\w+|r?em)?$/.test(value || '') && /0/.test(value);
+  const full = value => /^100(%|[dsl]?v[wh]|vmax)$/.test(value || '');
+  if (!zero(style.top) || !zero(style.left)) return false;
+  if (!(zero(style.right) || full(style.width)) || !(zero(style.bottom) || full(style.height))) return false;
+  if (style.position === 'absolute') {
+    for (let el = _boxParent(element); el && el !== document.body && el !== document.documentElement; el = _boxParent(el)) {
+      if (_positioned(_boxStyle(el))) return _fillsViewport(el);
+    }
+  }
+  return true;
+}
+// Where a branch paints among its siblings: the first stacking level met on
+// the way down. In-flow content is below z-index 0.
+// ponytail: opacity and transform stacking contexts are not modelled.
+function _paintLevel(branch) {
+  let level = -0.5;
+  for (const element of branch) {
+    const style = _boxStyle(element);
+    if (!_positioned(style)) continue;
+    const z = parseInt(style['z-index'], 10);
+    if (Number.isFinite(z)) return z;
+    level = 0;
+  }
+  return level;
+}
+function _paintsAbove(layer, target) {
+  const path = element => { const out = []; for (let el = element; el; el = _boxParent(el)) out.unshift(el); return out; };
+  const a = path(layer), b = path(target);
+  let common = 0;
+  while (common < a.length && common < b.length && a[common] === b[common]) common++;
+  if (common === a.length) return false;
+  const above = _paintLevel(a.slice(common));
+  if (common === b.length) return above >= 0;
+  const below = _paintLevel(b.slice(common));
+  return above !== below ? above > below : !!(target.compareDocumentPosition(layer) & 4);
+}
+// The topmost viewport-filling layer painted above `target`, or null.
+function _coveringLayer(target) {
+  const root = target.ownerDocument || document;
+  const index = _boxRuleIndex(root, true);
+  const found = new Set();
+  for (const selector of [...index.layers, '[style*="position"]']) {
+    try { for (const element of root.querySelectorAll(selector)) found.add(element); } catch (_) {}
+  }
+  let top = null;
+  for (const element of found) {
+    if (element === target || element.contains(target)) continue;
+    if (!_fillsViewport(element) || !_canBeHit(element) || !_paintsAbove(element, target)) continue;
+    if (!top || _paintsAbove(element, top)) top = element;
+  }
+  return top;
 }
 
 // Document.elementFromPoint / elementsFromPoint. Render builds use the retained
@@ -21966,9 +22203,9 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
     const clickTarget = globalThis.__obscura_click_target;
     _measuring = false;
     try {
-      const measured = _lastMeasuredAt(this, x, y);
-      if (measured) return measured;
-      return _syntheticElementFromPoint.call(this, x, y);
+      _boxRuleIndex(this, true);
+      const hit = _lastMeasuredAt(this, x, y) || _syntheticElementFromPoint.call(this, x, y);
+      return hit && _coveringLayer(hit) || hit;
     } finally {
       _measuring = true;
       globalThis.__obscura_click_target = clickTarget;
@@ -21989,7 +22226,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
       // existing geometry read, avoiding another native call per candidate.
       if (r.__obscuraPointerEventsNone ||
           (!('__obscuraPointerEventsNone' in r) && el.style?.pointerEvents === 'none')) continue;
-      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom && _canBeHit(el)) {
         // A descendant's layout rect can extend beyond an overflow clip. It
         // must not win hit testing where its scrolling ancestor hides it;
         // otherwise a wheel well outside a small pane scrolls that pane

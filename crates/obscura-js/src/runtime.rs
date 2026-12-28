@@ -7101,6 +7101,54 @@ mod tests {
     }
 
     #[test]
+    fn element_measured_under_a_covering_layer_is_not_hit_without_layout() {
+        let mut rt = setup_runtime(r#"<html><head><style>
+            .hidden { display: none !important } #off { display: block } .gone{display:none!important}
+            .overlay { position: fixed; inset: 0; z-index: 40; display: flex }
+            #hud { position: fixed; inset: 0; pointer-events: none; z-index: 90 }
+            #low { position: fixed; top: 0; left: 0; width: 100vw; height: 100% }
+            @media (min-width: 1px) { .off { visibility: hidden } }
+            @media (max-width: 1px) { #open { display: none } }
+            </style></head><body><div id="low"></div>
+            <main style="position:relative;z-index:1"><button id="open"></button></main>
+            <div class="gone"><button id="off"></button></div><button id="unseen" class="off"></button>
+            <div id="hud"></div><div id="dialog" class="overlay hidden"><button id="ok"></button></div></body></html>"#);
+        assert_eq!(rt.evaluate(r#"(() => {
+            const at = id => {
+                const rect = document.getElementById(id).getBoundingClientRect();
+                return document.elementFromPoint(rect.x + 50, rect.y + 10).id;
+            };
+            const out = [at('open'), at('off') === 'off', at('unseen') === 'unseen'];
+            const dialog = document.getElementById('dialog');
+            out.push(dialog.offsetParent === null, document.getElementById('off').offsetParent === null,
+                document.getElementById('off').checkVisibility(), document.getElementById('open').checkVisibility());
+            dialog.classList.remove('hidden');
+            out.push(at('open'), at('ok'));
+            dialog.classList.add('hidden');
+            out.push(at('open'));
+            const cover = document.createElement('div');
+            cover.id = 'cover';
+            cover.style.cssText = 'position:fixed;top:0;right:0;bottom:0;left:0;z-index:99';
+            document.body.append(cover);
+            out.push(at('open'));
+            return out;
+        })()"#).unwrap(), serde_json::json!(["open", false, false, true, true, false, true, "dialog", "ok", "open", "cover"]));
+    }
+
+    #[test]
+    fn page_hide_fires_once_in_order() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const seen = [];
+            for (const name of ['beforeunload', 'pagehide', 'unload'])
+                addEventListener(name, event => seen.push([name, event.isTrusted, document.visibilityState]));
+            document.addEventListener('visibilitychange', () => seen.push(['visibilitychange', document.hidden]));
+            __obscura_firePageHide(true); __obscura_firePageHide(true);
+            return seen;
+        })()"#).unwrap(), serde_json::json!([["beforeunload", true, "visible"], ["pagehide", true, "visible"], ["visibilitychange", true]]));
+    }
+
+    #[test]
     fn element_measured_cells_stay_apart_without_layout() {
         let markup = "<button></button>".repeat(400);
         let mut rt = setup_runtime(&format!("<main>{markup}</main>"));
