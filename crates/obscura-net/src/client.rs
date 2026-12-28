@@ -377,7 +377,7 @@ impl ResourceRequest {
 
     pub(crate) fn accept(&self) -> &'static str {
         match self.resource_type {
-            ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+            ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             ResourceType::Stylesheet => "text/css,*/*;q=0.1",
             // Wildcards also permit AVIF/JXL, which the renderer cannot decode.
             ResourceType::Image => "image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon",
@@ -535,7 +535,9 @@ pub(crate) fn request_fetch_site(request: &ResourceRequest, target: &Url, redire
 pub(crate) fn request_origin_header<'a>(
     request: &ResourceRequest, target: &Url, serialized_origin: &'a str, method_is_safe: bool,
 ) -> Option<&'a str> {
-    if cors_required(request, target) {
+    // Chrome names the origin on every module script, same-origin ones included.
+    let module = request.resource_type == ResourceType::Script && request.mode == RequestMode::Cors;
+    if module || cors_required(request, target) {
         return Some(serialized_origin);
     }
     if request.mode != RequestMode::Navigate || method_is_safe || request.initiator.is_none() {
@@ -1210,10 +1212,11 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String, &'static str) {
         .nth(1)
         .and_then(|s| s.split('.').next())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(145);
+        .unwrap_or(159);
     const GREASE_CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
     const GREASE_VER: [&str; 3] = ["8", "99", "24"];
-    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    // The brand shown at each position; Chromium stores the inverse.
+    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]];
     let grease_brand = format!(
         "Not{}A{}Brand",
         GREASE_CHARS[major % 11],
@@ -1258,7 +1261,7 @@ impl ObscuraHttpClient {
             proxy_url: proxy_url.map(|s| s.to_string()),
             cookie_jar,
             user_agent: RwLock::new(
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36".to_string(),
             ),
             accept_language: RwLock::new(
                 crate::identity_overrides().accept_language().unwrap_or_else(|| "en-US,en;q=0.9".to_string()),
@@ -1717,7 +1720,7 @@ impl ObscuraHttpClient {
             headers.insert(
                 HeaderName::from_static("sec-ch-ua"),
                 HeaderValue::from_str(&sec_ch_ua)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"")),
             );
             headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static(mobile));
             headers.insert(
@@ -1729,7 +1732,7 @@ impl ObscuraHttpClient {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
             headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap_or_else(|_| {
-                HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
+                HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
             }));
             headers.insert(
                 reqwest::header::ACCEPT,
@@ -1743,7 +1746,7 @@ impl ObscuraHttpClient {
                 HeaderName::from_static("sec-fetch-mode"),
                 HeaderValue::from_static(request.mode.header_value()),
             );
-            if request.mode == RequestMode::Navigate {
+            if request.mode == RequestMode::Navigate && request.initiator.is_none() {
                 headers.insert(HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
             }
             headers.insert(

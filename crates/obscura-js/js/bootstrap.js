@@ -8900,7 +8900,7 @@ globalThis.ContentIndex = class ContentIndex {};
 
 function _chromeMajor() {
   var m = (globalThis.__obscura_ua || '').match(/Chrome\/(\d+)/);
-  return m ? (m[1] | 0) : 145;
+  return m ? (m[1] | 0) : 159;
 }
 // Chromium derives the sec-ch-ua GREASE brand, version, and brand order
 // deterministically from the Chrome major version
@@ -8909,7 +8909,9 @@ function _chromeMajor() {
 // hardcoding one static token.
 var _GREASE_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
 var _GREASE_VER = ['8', '99', '24'];
-var _BRAND_PERMS = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+// Each row lists the brand shown at each position. Chromium stores the inverse
+// (the position of each brand), which differs only for the two 3-cycles.
+var _BRAND_PERMS = [[0,1,2],[0,2,1],[1,0,2],[2,0,1],[1,2,0],[2,1,0]];
 function _uaBrands() {
   var seed = _chromeMajor();
   var grease = {
@@ -9043,12 +9045,12 @@ globalThis.navigator = {
   defGetter('userAgent', function() {
     return globalThis.__obscura_ua ||
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+      "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
   });
   defGetter('appVersion', function() {
     return (globalThis.__obscura_ua ||
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36").replace('Mozilla/', '');
+      "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36").replace('Mozilla/', '');
   });
   defGetter('platform', function() {
     return globalThis.__obscura_platform || "Win32";
@@ -9393,6 +9395,9 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
   if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(initBody) && initBody.buffer instanceof ArrayBuffer) {
     return new Uint8Array(initBody.buffer, initBody.byteOffset, initBody.byteLength);
   }
+  if (synthesizeContentType && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = 'text/plain;charset=UTF-8';
+  }
   return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
 }
 
@@ -9488,7 +9493,6 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     ? init.body
     : (request ? request.body : undefined);
   const body = _serializeBody(initBody, _h, !(inheritsRequestBody && init.headers !== undefined));
-  const hdrs = JSON.stringify(_h);
   const fetchMode = init.mode || (request ? request.mode : "cors");
   const fetchRedirect = init.redirect || (request ? request.redirect : "follow");
   const fetchCredentials = init.credentials !== undefined
@@ -9498,6 +9502,18 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     throw new TypeError("Failed to execute 'fetch': '" + fetchCredentials + "' is not a valid RequestCredentials value");
   }
   const pageOrigin = (function() { try { const u = new URL(_domParse("document_url") || "about:blank"); return u.origin; } catch(e) { return ""; } })();
+  // The cache mode shows on the wire. Same-origin only: as page headers these
+  // would make a cross-origin request preflight, which the mode does not.
+  const cacheMode = init.cache || (request ? request.cache : 'default');
+  if ((cacheMode === 'no-store' || cacheMode === 'reload' || cacheMode === 'no-cache') && url.startsWith(pageOrigin + '/')) {
+    const set = Object.keys(_h).map(k => k.toLowerCase());
+    const reload = cacheMode !== 'no-cache';
+    if (!set.includes('cache-control')) {
+      _h['Cache-Control'] = reload ? 'no-cache' : 'max-age=0';
+      if (reload && !set.includes('pragma')) _h['Pragma'] = 'no-cache';
+    }
+  }
+  const hdrs = JSON.stringify(_h);
   const initSignal = init.signal;
   const inputSignal = initSignal !== undefined ? initSignal : (request ? request.signal : null);
   if (inputSignal != null && !_abortSignalState(inputSignal)) {

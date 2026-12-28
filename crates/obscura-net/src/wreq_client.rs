@@ -27,8 +27,10 @@ use crate::client::{
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
+    BodyReadFailure, ResourceRequest, ResourceType, Response, SsrfGuardResolver,
 };
+#[cfg(feature = "stealth")]
+use wreq::IntoEmulation;
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
 
@@ -61,6 +63,71 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
             Ok(iter)
         })
     }
+}
+
+/// What every request of the identity carries unless it says otherwise.
+#[cfg(feature = "stealth")]
+fn default_headers(platform: StealthPlatform) -> wreq::header::HeaderMap {
+    let (brands, ua_platform, mobile) = chrome_client_hints(platform.user_agent());
+    [
+        ("sec-ch-ua", brands.as_str()),
+        ("sec-ch-ua-mobile", mobile),
+        ("sec-ch-ua-platform", ua_platform.as_str()),
+        ("user-agent", platform.user_agent()),
+        ("accept", "*/*"),
+        ("accept-encoding", "gzip, deflate, br, zstd"),
+        ("accept-language", "en-US,en;q=0.9"),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        let value = wreq::header::HeaderValue::from_str(value).ok()?;
+        Some((wreq::header::HeaderName::from_static(name), value))
+    })
+    .collect()
+}
+
+/// The order and HTTP/1 spelling Chrome gives a request's headers. Chrome
+/// scatters page-supplied headers by a hash of the whole set; here they sit
+/// together, sorted, so equal requests stay equal.
+#[cfg(feature = "stealth")]
+fn chrome_header_order<'a>(
+    navigation: bool,
+    script: bool,
+    supplied: impl Iterator<Item = &'a String>,
+) -> wreq::header::OrigHeaderMap {
+    const FIRST: &[&str] = &["Host", "Connection", "Content-Length"];
+    const NAVIGATION: &[&str] = &[
+        "Cache-Control", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "Origin",
+        "Content-Type", "Upgrade-Insecure-Requests", "User-Agent",
+    ];
+    const SUBRESOURCE: &[&str] = &[
+        "Pragma", "Cache-Control", "sec-ch-ua-platform", "User-Agent", "sec-ch-ua",
+        "Content-Type", "sec-ch-ua-mobile",
+    ];
+    const LAST: &[&str] = &[
+        "Accept", "Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-User",
+        "Sec-Fetch-Dest", "Referer", "Accept-Encoding", "Accept-Language", "Cookie", "priority",
+    ];
+    // A module script's Origin leads the request-specific headers.
+    let origin: &[&str] = if script { &["Origin"] } else { &[] };
+    let middle = if navigation { NAVIGATION } else { SUBRESOURCE };
+    let known = || FIRST.iter().chain(origin).chain(middle).chain(LAST);
+    let mut own: Vec<&String> = supplied
+        .filter(|name| !known().any(|known| known.eq_ignore_ascii_case(name)))
+        .collect();
+    own.sort_by_key(|name| name.to_ascii_lowercase());
+    own.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+    let mut order = wreq::header::OrigHeaderMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let leading = FIRST.iter().chain(origin).chain(middle).map(|name| name.to_string());
+    let trailing = LAST.iter().map(|name| name.to_string());
+    for name in leading.chain(own.into_iter().cloned()).chain(trailing) {
+        if seen.insert(name.to_ascii_lowercase()) {
+            order.insert(name);
+        }
+    }
+    order
 }
 
 #[cfg(feature = "stealth")]
@@ -232,7 +299,7 @@ impl StealthHttpClient {
         )
     }
 
-    /// Builds the client with the Chrome145 emulation of `platform`.
+    /// Builds the client with the Chrome identity of `platform`.
     pub fn with_proxy_and_platform(
         cookie_jar: Arc<CookieJar>,
         proxy_url: Option<&str>,
@@ -261,13 +328,16 @@ impl StealthHttpClient {
         platform: StealthPlatform,
     ) -> Result<wreq::Client, ObscuraNetError> {
         let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
-        let emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome145)
+        let mut emulation = wreq_util::Emulation::builder()
+            .profile(wreq_util::Profile::Chrome157)
             .platform(platform.wreq())
-            .build();
+            .build()
+            .into_emulation();
+        // The profile's own headers describe a typed navigation of its version.
+        emulation.headers = default_headers(platform);
 
         let mut builder = wreq::Client::builder()
-            .emulation(emulation_opts)
+            .emulation(emulation)
             // Read a folded header line (obs-fold) as Chrome does instead of
             // failing the response. Set after `emulation()`, which overwrites
             // `http1_options`; the Chrome profile leaves them unset.
@@ -347,7 +417,7 @@ impl StealthHttpClient {
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`),
     /// with client hints derived from it. `None` keeps the
-    /// Chrome145 emulation UA and hints of the chosen platform untouched.
+    /// default UA and hints of the chosen platform untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
         self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
         self.user_agent = user_agent;
@@ -470,8 +540,11 @@ impl StealthHttpClient {
             }
             if request.mode == RequestMode::Navigate {
                 req = req
-                    .header("upgrade-insecure-requests", "1")
-                    .header("sec-fetch-user", "?1");
+                    .header("upgrade-insecure-requests", "1");
+                // Only a navigation the user started carries it.
+                if request.initiator.is_none() {
+                    req = req.header("sec-fetch-user", "?1");
+                }
             }
             let referer = request_referrer(referrer.as_ref(), &current_url);
             if let Some(referer) = &referer {
@@ -523,6 +596,12 @@ impl StealthHttpClient {
             if let Some(origin) = request_origin_header(&request, &current_url, &request_origin, matches!(method, wreq::Method::GET | wreq::Method::HEAD)) {
                 req = req.header("origin", origin);
             }
+
+            req = req.orig_headers(chrome_header_order(
+                request.mode == RequestMode::Navigate,
+                request.resource_type == ResourceType::Script,
+                effective_headers.keys(),
+            ));
 
             let request_info = RequestInfo {
                 url: current_url.clone(),
@@ -742,6 +821,13 @@ impl StealthHttpClient {
             }
             req = req.header(k.as_str(), v.as_str());
         }
+        let value = |name: &str| headers.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
+        req = req.orig_headers(chrome_header_order(
+            value("sec-fetch-mode") == Some("navigate"),
+            value("sec-fetch-dest") == Some("script"),
+            headers.keys().chain(extra_headers.keys()),
+        ));
         drop(extra_headers);
         for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             req = req.header(k.as_str(), v.as_str());
@@ -844,7 +930,7 @@ mod tests {
         ];
         let hints = [
             "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\"",
-            "\"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\", \"Chromium\";v=\"130\"",
+            "\"Chromium\";v=\"130\", \"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\"",
             "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", \"Google Chrome\";v=\"140\"",
         ];
         let platforms = ["\"Windows\"", "\"macOS\"", "\"Linux\""];
@@ -881,6 +967,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Orders recorded from Chrome 159 over HTTP/2.
+    #[test]
+    fn stealth_header_order_matches_chrome() {
+        let order = |navigation, script, supplied: &[&str], sent: &str| {
+            let supplied: Vec<String> = supplied.iter().map(|name| name.to_string()).collect();
+            let order = super::chrome_header_order(navigation, script, supplied.iter());
+            let names: Vec<_> = order.iter().map(|(name, _)| name.as_str().to_string()).collect();
+            let sent: Vec<_> = sent.split(',').collect();
+            let mut sorted = sent.clone();
+            sorted.sort_by_key(|name| names.iter().position(|known| known == name).expect(name));
+            assert_eq!(sorted, sent);
+        };
+        order(true, false, &[], "sec-ch-ua,sec-ch-ua-mobile,sec-ch-ua-platform,upgrade-insecure-requests,user-agent,accept,sec-fetch-site,sec-fetch-mode,sec-fetch-user,sec-fetch-dest,referer,accept-encoding,accept-language,cookie,priority");
+        order(false, false, &["Content-Type"], "content-length,sec-ch-ua-platform,user-agent,sec-ch-ua,content-type,sec-ch-ua-mobile,accept,origin,sec-fetch-site,sec-fetch-mode,sec-fetch-dest,referer,accept-encoding,accept-language,cookie,priority");
+        order(false, false, &[], "pragma,cache-control,sec-ch-ua-platform,user-agent,sec-ch-ua,sec-ch-ua-mobile,accept,sec-fetch-site,sec-fetch-mode,sec-fetch-dest,referer,accept-encoding,accept-language,cookie,priority");
+        order(false, true, &[], "origin,sec-ch-ua-platform,user-agent,sec-ch-ua,sec-ch-ua-mobile,accept,sec-fetch-site,sec-fetch-mode,sec-fetch-dest,referer,accept-encoding,accept-language,cookie,priority");
+        order(false, false, &["X-Beta", "x-alpha", "x-beta"], "sec-ch-ua-mobile,x-alpha,x-beta,accept");
+    }
+
+    #[test]
+    fn stealth_default_headers_claim_one_chrome_version() {
+        let headers = super::default_headers(StealthPlatform::Windows);
+        assert_eq!(headers["sec-ch-ua"], "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"");
+        assert!(headers["user-agent"].to_str().unwrap().contains(" Chrome/159.0.0.0 "));
+    }
+
+    #[tokio::test]
+    async fn stealth_subresources_do_not_look_like_navigations() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            (0..3).map(|_| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap().to_ascii_lowercase()
+            }).collect::<Vec<_>>()
+        });
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let module = crate::ResourceRequest::module_script(&url, &url);
+        client.fetch_resource_with_callbacks(&url, module, None).await.unwrap();
+        client.fetch_navigation_request_from_document(&url, "GET", None, None, Some(&url), None).await.unwrap();
+        client.fetch(&url).await.unwrap();
+        let [module, from_page, typed]: [String; 3] = server.join().unwrap().try_into().unwrap();
+        assert!(!module.contains("upgrade-insecure-requests") && !module.contains("sec-fetch-user"), "{module}");
+        assert!(module.contains(&format!("origin: {}\r\n", url.origin().ascii_serialization())), "{module}");
+        assert!(from_page.contains("upgrade-insecure-requests: 1") && !from_page.contains("sec-fetch-user"), "{from_page}");
+        assert!(typed.contains("sec-fetch-user: ?1"), "{typed}");
     }
 
     #[tokio::test]

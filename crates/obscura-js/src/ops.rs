@@ -5266,6 +5266,25 @@ fn derived_request_headers(
         ResourceType::Fetch | ResourceType::Xhr => {
             scripted_request_headers(document, target, prior_site, mode)
         }
+        ResourceType::Document | ResourceType::Stylesheet => {
+            let frame = resource_type == ResourceType::Document;
+            let mut headers = script_subresource_headers(document, target, prior_site);
+            for (name, value) in &mut headers {
+                *value = match *name {
+                    "Accept" if frame => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+                    "Accept" => "text/css,*/*;q=0.1",
+                    "Sec-Fetch-Dest" if frame => "iframe",
+                    "Sec-Fetch-Dest" => "style",
+                    "Sec-Fetch-Mode" if frame => "navigate",
+                    _ => continue,
+                }
+                .to_string();
+            }
+            if frame {
+                headers.push(("Upgrade-Insecure-Requests", "1".to_string()));
+            }
+            headers
+        }
         _ => Vec::new(),
     }
 }
@@ -5569,7 +5588,7 @@ async fn fetch_url_inner(
 
     let user_agent = match &http_client {
         Some(client) => client.user_agent.read().await.clone(),
-        None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
+        None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36".to_string(),
     };
 
     let initial_request_origin = request_origin(&url).unwrap_or_default();
@@ -6162,6 +6181,8 @@ async fn stealth_fetch_all(
         let priority = match resource_type {
             ResourceType::Fetch | ResourceType::Xhr => Some("u=1, i"),
             ResourceType::Script => Some("u=1"),
+            ResourceType::Document => Some("u=0, i"),
+            ResourceType::Stylesheet => Some("u=0"),
             _ => None,
         };
         if let Some(priority) = priority {

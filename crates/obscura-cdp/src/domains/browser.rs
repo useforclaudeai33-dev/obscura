@@ -11,7 +11,7 @@ pub(crate) fn user_agent(context: &obscura_browser::BrowserContext) -> &str {
 pub(crate) fn product(user_agent: &str) -> &str {
     user_agent.split_whitespace()
         .find(|part| part.starts_with("Chrome/"))
-        .unwrap_or("Chrome/145.0.0.0")
+        .unwrap_or("Chrome/159.0.0.0")
 }
 
 pub(crate) fn version(user_agent: &str) -> Value {

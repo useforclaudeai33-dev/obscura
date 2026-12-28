@@ -35,12 +35,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 tokio-socks = "0.5"
-# wreq and wreq-util are pre-release crates whose API changes between rc builds
-# (CertStore moved out of `tls`, `cert_store` renamed to `tls_cert_store`, the
-# Emulation builder reshuffled). A caret requirement let a fresh resolve pull a
-# newer, incompatible rc and broke `cargo build --features stealth` (issue #234).
-# Pin exact versions so the build always resolves to the API wreq_client.rs targets.
-wreq-util = { path = "../../vendor/wreq-util", version = "=3.0.0-rc.12", optional = true, features = ["emulation-compression"] }
+# The newest Chrome profiles are not in a published release yet, so the
+# workspace pins the whole family to reviewed commits (see [patch.crates-io]).
+# `emulation-chromium-pki` supplies the trust-anchor list Chrome sends.
+wreq-util = { version = "=0.2.1", optional = true, features = ["emulation-chromium-pki"] }
 
 [dev-dependencies]
 socket2 = "0.6"
@@ -57,7 +55,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # Enabling it on other platforms produces unresolved `build_script_main_*`
 # symbols at link time (see issue #39).
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-wreq = { version = "=6.0.0-rc.29", optional = true, features = ["prefix-symbols", "socks", "stream", "gzip", "brotli", "deflate", "zstd", "ws"] }
+wreq = { version = "=0.16.1", optional = true, features = ["prefix-symbols", "socks", "stream", "gzip", "brotli", "deflate", "zstd", "ws"] }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
-wreq = { version = "=6.0.0-rc.29", optional = true, features = ["socks", "stream", "gzip", "brotli", "deflate", "zstd", "ws"] }
+wreq = { version = "=0.16.1", optional = true, features = ["socks", "stream", "gzip", "brotli", "deflate", "zstd", "ws"] }

@@ -423,7 +423,7 @@ with a 412 × 839 viewport, touch input, an Android User-Agent and mobile client
 
 ### Anti-fingerprinting
 - Per-session fingerprint randomization (GPU, screen, canvas, audio, battery)
-- Realistic `navigator.userAgentData` (Chrome 145, high-entropy values)
+- Realistic `navigator.userAgentData` (Chrome 159, high-entropy values)
 - `event.isTrusted = true` for dispatched events
 - Hidden internal properties (`Object.keys(window)` safe)
 - Native function masking (`Function.prototype.toString()` → `[native code]`)

@@ -444,3 +444,50 @@ async fn send_beacon_posts_its_data() {
     assert_eq!(header_value(beacon, "sec-fetch-mode").as_deref(), Some("no-cors"));
     assert_eq!(header_value(beacon, "origin").as_deref(), Some(origin.as_str()));
 }
+
+/// What a request is for decides its headers: a text body names its type, the
+/// cache mode reaches the wire, and a frame announces a navigation.
+#[tokio::test(flavor = "current_thread")]
+async fn request_headers_follow_the_body_cache_mode_and_destination() {
+    let (origin, requests) = spawn_recording_server(script_response);
+    let document_url = format!("{origin}/page");
+    let mut runtime = runtime_for(&document_url).await;
+    runtime
+        .evaluate_for_cdp(
+            r#"(async () => {
+                await (await fetch('/text', {method: 'POST', body: 'a'})).text();
+                await (await fetch('/json', {method: 'POST', body: '{}', headers: {'content-type': 'application/json'}})).text();
+                await (await fetch('/fresh', {cache: 'no-store'})).text();
+                const frame = document.createElement('iframe');
+                frame.src = '/frame';
+                document.body.append(frame);
+                // The frame's request started first; these round trips let it land.
+                for (let i = 0; i < 20; i++) await (await fetch('/after')).text();
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .expect("request evaluation");
+    let logged = requests.lock().expect("request log").clone();
+    let request = |path: &str| {
+        logged
+            .iter()
+            .find(|request| request.lines().next().is_some_and(|line| line.contains(&format!(" {path} "))))
+            .unwrap_or_else(|| panic!("no request for {path}: {logged:?}"))
+    };
+    for (path, name, expected) in [
+        ("/text", "content-type", Some("text/plain;charset=UTF-8")),
+        ("/json", "content-type", Some("application/json")),
+        ("/fresh", "cache-control", Some("no-cache")),
+        ("/fresh", "pragma", Some("no-cache")),
+        ("/after", "cache-control", None),
+        ("/frame", "sec-fetch-dest", Some("iframe")),
+        ("/frame", "sec-fetch-mode", Some("navigate")),
+        ("/frame", "sec-fetch-site", Some("same-origin")),
+        ("/frame", "upgrade-insecure-requests", Some("1")),
+        ("/frame", "referer", Some(document_url.as_str())),
+    ] {
+        assert_eq!(header_value(request(path), name).as_deref(), expected, "{path} {name}");
+    }
+}

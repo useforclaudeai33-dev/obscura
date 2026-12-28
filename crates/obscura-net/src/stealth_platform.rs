@@ -53,26 +53,26 @@ impl StealthPlatform {
         }
     }
 
-    /// The User-Agent header of the identity. Pinned to Chrome 145 to match
-    /// the wreq emulation profile (`Profile::Chrome145`); keep in lockstep
-    /// when that profile bumps.
+    /// The User-Agent header of the identity. Chrome 159 handshakes
+    /// exactly like the emulated `Profile::Chrome157`; compare again before
+    /// changing either.
     pub const fn user_agent(self) -> &'static str {
         match self {
             Self::Windows => {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
-                 Chrome/145.0.0.0 Safari/537.36"
+                 Chrome/159.0.0.0 Safari/537.36"
             }
             Self::MacOS => {
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) \
-                 Chrome/145.0.0.0 Safari/537.36"
+                 Chrome/159.0.0.0 Safari/537.36"
             }
             Self::Linux => {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
-                 Chrome/145.0.0.0 Safari/537.36"
+                 Chrome/159.0.0.0 Safari/537.36"
             }
             Self::Android => {
                 "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) \
-                 Chrome/145.0.0.0 Mobile Safari/537.36"
+                 Chrome/159.0.0.0 Mobile Safari/537.36"
             }
         }
     }
