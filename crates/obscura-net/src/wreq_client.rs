@@ -65,6 +65,28 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
     }
 }
 
+/// The connection settings of Chrome on `platform`.
+#[cfg(feature = "stealth")]
+fn chrome_emulation(platform: StealthPlatform) -> wreq::Emulation {
+    wreq_util::Emulation::builder()
+        .profile(wreq_util::Profile::Chrome157)
+        .platform(platform.wreq())
+        .build()
+        .into_emulation()
+}
+
+/// Chrome's settings for a WebSocket. The handshake offers HTTP/1.1 only, and
+/// Chrome sends application settings (ALPS) only along with HTTP/2.
+#[cfg(feature = "stealth")]
+pub(crate) fn websocket_emulation(platform: StealthPlatform) -> wreq::Emulation {
+    let mut emulation = chrome_emulation(platform);
+    emulation.headers = Default::default();
+    if let Some(tls) = emulation.tls_options.as_mut() {
+        tls.alps_protocols = None;
+    }
+    emulation
+}
+
 /// What every request of the identity carries unless it says otherwise.
 #[cfg(feature = "stealth")]
 fn default_headers(platform: StealthPlatform) -> wreq::header::HeaderMap {
@@ -266,7 +288,7 @@ pub struct StealthHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
-    platform: StealthPlatform,
+    pub(crate) platform: StealthPlatform,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String, &'static str)>,
 }
@@ -328,11 +350,7 @@ impl StealthHttpClient {
         platform: StealthPlatform,
     ) -> Result<wreq::Client, ObscuraNetError> {
         let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
-        let mut emulation = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome157)
-            .platform(platform.wreq())
-            .build()
-            .into_emulation();
+        let mut emulation = chrome_emulation(platform);
         // The profile's own headers describe a typed navigation of its version.
         emulation.headers = default_headers(platform);
 

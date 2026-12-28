@@ -342,6 +342,7 @@ impl crate::StealthHttpClient {
         let mut request = self
             .wreq_client()?
             .websocket(url.as_str())
+            .emulation(crate::wreq_client::websocket_emulation(self.platform))
             .default_headers(false)
             .orig_headers(order)
             .max_message_size(MAX_MESSAGE_BYTES)
@@ -869,7 +870,7 @@ mod tests {
         /// The cipher suites, extension types, groups and signature algorithms
         /// of the first ClientHello a connection to the returned port sends.
         /// GREASE values are random per connection and are left out; so are
-        /// padding and the two extensions that depend on the offered ALPN.
+        /// padding and the ALPN extension.
         async fn client_hello(connect: impl std::future::Future<Output = ()>, listener: TcpListener) -> (Vec<u16>, Vec<u16>, Vec<u8>, Vec<u8>, Vec<u8>) {
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -904,8 +905,7 @@ mod tests {
                     16 => alpn = body,
                     _ => {}
                 }
-                // 21 padding, 16 ALPN, 17513 and 17613 application settings.
-                if !grease(kind) && ![21, 17513, 17613].contains(&kind) {
+                if !grease(kind) && kind != 21 {
                     types.push(kind);
                 }
                 at += 4 + length;
@@ -931,7 +931,10 @@ mod tests {
             let socket = client_hello(async { let _ = client.connect_websocket(&wss, None, None, &[]).await; }, listener).await;
 
             assert_eq!(socket.0, fetched.0, "cipher suites");
-            assert_eq!(socket.1, fetched.1, "extension types");
+            // 17613, application settings, goes with HTTP/2 only.
+            assert!(fetched.1.contains(&17613), "{:?}", fetched.1);
+            let without_settings: Vec<u16> = fetched.1.iter().copied().filter(|kind| *kind != 17613).collect();
+            assert_eq!(socket.1, without_settings, "extension types");
             assert_eq!(socket.2, fetched.2, "supported groups");
             assert_eq!(socket.3, fetched.3, "signature algorithms");
             // An upgrade is HTTP/1.1, so that is the only protocol offered.
