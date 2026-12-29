@@ -2869,7 +2869,9 @@ fn fast_path_response(
 
     let result = match req.method.as_str() {
         "Browser.close" => Some(json!({})),
-        "Network.enable" | "Network.setCacheDisabled" | "Network.setRequestInterception" |
+        // Only methods without any state belong here: `Network.enable` subscribes
+        // its session to WebSocket events, so the dispatcher has to see it.
+        "Network.setCacheDisabled" | "Network.setRequestInterception" |
         "Page.setInterceptFileChooserDialog" |
         "Runtime.runIfWaitingForDebugger" | "Runtime.discardConsoleEntries" |
         "Performance.enable" | "Log.enable" | "Security.enable" |
@@ -3527,6 +3529,15 @@ mod tests {
             });
             assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
                 "lifecycle subscriptions must not be acknowledged without updating state");
+        }
+    }
+
+    #[test]
+    fn network_subscription_commands_reach_the_stateful_dispatcher() {
+        for method in ["Network.enable", "Network.disable"] {
+            let request = json!({"id": 1, "method": method, "sessionId": "page-session"});
+            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
+                "{method} must not be acknowledged without updating state");
         }
     }
 

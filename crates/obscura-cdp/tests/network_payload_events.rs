@@ -195,3 +195,58 @@ async fn page_websockets_emit_network_events() {
     evaluate(&mut ctx, "1").await;
     assert!(!ctx.pending_events.iter().any(|event| event.method.starts_with("Network.webSocket")));
 }
+
+/// The same through a real connection: some commands are answered before they
+/// reach the dispatcher, which the tests above call directly.
+#[tokio::test(flavor = "current_thread")]
+async fn clients_of_the_server_receive_websocket_events() {
+    let url = echo_server().await;
+    let ready = std::env::temp_dir().join(format!("obscura-network-events-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&ready);
+    tokio::task::LocalSet::new().run_until(async {
+        let ready_file = ready.clone();
+        tokio::task::spawn_local(async move {
+            obscura_cdp::server::start_with_serve_options_limit_and_ready_file(
+                0, "127.0.0.1", None, false, None, false, None, true, 8, Some(&ready_file)).await.unwrap();
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "server did not start");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let address: Value = serde_json::from_slice(&std::fs::read(&ready).unwrap()).unwrap();
+        let (mut client, _) = tokio_tungstenite::connect_async(
+            format!("ws://127.0.0.1:{}/devtools/browser", address["port"].as_u64().unwrap())).await.unwrap();
+        let mut events = Vec::new();
+        let mut session = Value::Null;
+        for (id, method, params) in [
+            (1, "Target.createTarget", json!({"url": "about:blank"})),
+            (2, "Network.enable", json!({})),
+            (3, "Runtime.evaluate", json!({"expression": exchange(&url), "awaitPromise": true, "returnByValue": true})),
+            (4, "Runtime.evaluate", json!({"expression": "1"})),
+        ] {
+            let mut command = json!({"id": id, "method": method, "params": params});
+            if !session.is_null() { command["sessionId"] = session.clone(); }
+            client.send(Message::Text(command.to_string().into())).await.unwrap();
+            loop {
+                let frame = tokio::time::timeout_at(deadline, client.next()).await
+                    .unwrap_or_else(|_| panic!("timeout waiting for {method}")).unwrap().unwrap();
+                let Message::Text(text) = frame else { continue };
+                let message: Value = serde_json::from_str(&text).unwrap();
+                if message["id"] == id {
+                    assert!(message.get("error").is_none(), "{message}");
+                    if id == 1 { session = json!(format!("{}-session", message["result"]["targetId"].as_str().unwrap())); }
+                    break;
+                }
+                if let Some(name) = message["method"].as_str().and_then(|name| name.strip_prefix("Network.webSocket")) {
+                    assert_eq!(message["sessionId"], session);
+                    events.push(name.to_string());
+                }
+            }
+        }
+        assert_eq!(events, ["Created", "WillSendHandshakeRequest", "HandshakeResponseReceived",
+            "FrameSent", "FrameReceived", "FrameSent", "FrameReceived", "Closed"]);
+        let _ = client.close(None).await;
+    }).await;
+    let _ = std::fs::remove_file(ready);
+}
