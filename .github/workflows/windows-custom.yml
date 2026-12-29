@@ -78,7 +78,7 @@ jobs:
           for i in $(seq 150); do
             out="$(timeout 60 "$exe" --exact child_frame_tree::cross_origin_iframe_owner_metadata_does_not_revive_detached_contexts 2>&1)"
             code=$?
-            if [ "$code" != 0 ]; then bad=$((bad+1)); last="exit $code: ${out: -2500}"; fi
+            if [ "$code" != 0 ]; then bad=$((bad+1)); last="exit $code: $(tail -c 2500 <<<"$out")"; fi
           done
           last="${last//'%'/'%25'}"; last="${last//$'\r'/}"
           echo "::notice title=${{ matrix.ref }}::$bad of 150 failed. ${last//$'\n'/'%0A'}"
