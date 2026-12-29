@@ -68,6 +68,14 @@ OBSCURA_MODULE_BUDGET_MS=10000 obscura serve
 
 This shorter budget applies when the document body already contains more than 50 descendant nodes, where modules are normally progressive enhancement and should not delay navigation indefinitely. For an unmounted SPA shell, Obscura instead gives each module the full `OBSCURA_SCRIPT_DEADLINE_MS` budget so the app has time to mount. Module network requests remain independently bounded by `OBSCURA_FETCH_TIMEOUT_MS`.
 
+### `OBSCURA_STORAGE_AUTOSAVE_MS`
+
+How often `obscura serve` writes an open CDP connection's changed cookies and `localStorage` to the profile given by `--storage-dir`, in milliseconds. Default 5000 (5 seconds). `0` writes them only when the connection closes, so killing the process loses everything since it opened.
+
+```bash
+OBSCURA_STORAGE_AUTOSAVE_MS=1000 obscura serve --storage-dir ./profile
+```
+
 ### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
 
 How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.

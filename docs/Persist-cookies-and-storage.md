@@ -72,6 +72,8 @@ off, so check that `cookies.json` appears when persistence matters.
 
 - After every navigation completes (CDP `Page.navigate`, MCP `browser_navigate`),
   and only when something actually changed.
+- Every 5 seconds while a CDP connection is open, and when it closes, if
+  something changed. `OBSCURA_STORAGE_AUTOSAVE_MS` sets the interval.
 - On clean process exit (Ctrl-C, SIGTERM).
 - Manually via CDP `Network.setCookie` and `Network.deleteCookies`.
 

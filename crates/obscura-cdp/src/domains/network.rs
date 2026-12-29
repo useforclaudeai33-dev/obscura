@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Value};
 
 use obscura_net::CookieJar;
@@ -31,8 +32,22 @@ pub async fn handle(
     session_id: &Option<String>,
 ) -> Result<Value, String> {
     match method {
-        "enable" => Ok(json!({})),
+        "enable" => {
+            if let Some(session) = session_id {
+                if let Some(page_id) = ctx.sessions.get(session).cloned() {
+                    ctx.network_enabled_sessions.insert(session.clone());
+                    ctx.refresh_runtime_event_collection(&page_id);
+                }
+            }
+            Ok(json!({}))
+        }
         "disable" => {
+            if let Some(session) = session_id {
+                ctx.network_enabled_sessions.remove(session);
+                if let Some(page_id) = ctx.sessions.get(session).cloned() {
+                    ctx.refresh_runtime_event_collection(&page_id);
+                }
+            }
             if let Some(page) = ctx.get_session_page_mut(session_id) {
                 page.clear_response_bodies();
             } else {
@@ -143,6 +158,21 @@ pub async fn handle(
                 })),
                 None => Err(format!("No response body found for requestId {}", request_id)),
             }
+        }
+        "getRequestPostData" => {
+            let request_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .ok_or("Network.getRequestPostData requires requestId")?;
+            let body = match ctx.get_session_page(session_id) {
+                Some(page) => page.get_request_post_data(request_id),
+                None => ctx.pages.iter().find_map(|page| page.get_request_post_data(request_id)),
+            }
+            .ok_or("No post data available for the request")?;
+            Ok(match std::str::from_utf8(&body) {
+                Ok(text) => json!({"postData": text, "base64Encoded": false}),
+                Err(_) => json!({"postData": BASE64.encode(&body), "base64Encoded": true}),
+            })
         }
         _ => Err(format!("Unknown Network method: {}", method)),
     }

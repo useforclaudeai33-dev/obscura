@@ -16,13 +16,14 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use deno_core::{op2, AsyncRefCell, CancelFuture, CancelHandle, OpState, RcRef, Resource, ToJsBuffer};
 use futures_util::{SinkExt, StreamExt};
 use obscura_net::websocket::{WebSocketConnection, WebSocketFailure, WebSocketFrame};
 use obscura_net::{ObscuraHttpClient, ObscuraNetError};
 use tokio::sync::{mpsc, Notify};
 
-use crate::ops::{frame_state, glob_match, ObscuraState};
+use crate::ops::{frame_state, glob_match, ObscuraState, RuntimeEvent, SharedState};
 
 /// The client a page's requests go through. A stealth page keeps its sockets
 /// on the stealth transport, as it does its fetches.
@@ -87,6 +88,9 @@ pub struct WebSocketEvent {
     kind: &'static str,
     text: Option<String>,
     data: Option<ToJsBuffer>,
+    /// The bytes of `data`, for the CDP event.
+    #[serde(skip)]
+    raw: Option<Vec<u8>>,
     protocol: Option<String>,
     extensions: Option<String>,
     code: u16,
@@ -96,7 +100,7 @@ pub struct WebSocketEvent {
 
 impl WebSocketEvent {
     fn new(kind: &'static str) -> Self {
-        Self { kind, text: None, data: None, protocol: None, extensions: None, code: 0, reason: String::new(), was_clean: false }
+        Self { kind, text: None, data: None, raw: None, protocol: None, extensions: None, code: 0, reason: String::new(), was_clean: false }
     }
 
     fn close(code: u16, reason: String, was_clean: bool) -> Self {
@@ -111,6 +115,8 @@ impl WebSocketEvent {
 struct WebSocketResource {
     commands: mpsc::UnboundedSender<Command>,
     events: AsyncRefCell<mpsc::UnboundedReceiver<WebSocketEvent>>,
+    /// The socket's id in CDP `Network.webSocket*` events.
+    request_id: String,
     /// Bytes handed to `send()` that the task has not written yet.
     buffered: Arc<AtomicUsize>,
     cancel: CancelHandle,
@@ -124,6 +130,58 @@ impl Resource for WebSocketResource {
     // Dropping `commands` with the resource is what stops the task.
     fn close(self: Rc<Self>) {
         self.cancel.cancel();
+    }
+}
+
+/// Queue a `Network.webSocket*` event for the page, if a CDP session asked for
+/// Network events. `params` is only built when one did.
+fn record_cdp_event(
+    state: &OpState,
+    request_id: &str,
+    method: &'static str,
+    params: impl FnOnce() -> serde_json::Value,
+) {
+    let page = state.borrow::<SharedState>().clone();
+    let Ok(mut page) = page.try_borrow_mut() else { return };
+    if !page.network_events_enabled {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let mut params = params();
+    params["requestId"] = serde_json::json!(request_id);
+    if method != "Network.webSocketCreated" {
+        params["timestamp"] = serde_json::json!(now);
+    }
+    if method == "Network.webSocketWillSendHandshakeRequest" {
+        params["wallTime"] = serde_json::json!(now);
+    }
+    if page.pending_runtime_events.len() >= 1_024 {
+        page.pending_runtime_events.pop_front();
+    }
+    page.pending_runtime_events.push_back(RuntimeEvent::WebSocket { method, params });
+}
+
+/// CDP carries text payloads as they are and binary ones as base64.
+fn frame_params(opcode: u8, mask: bool, payload: String) -> serde_json::Value {
+    serde_json::json!({"response": {"opcode": opcode, "mask": mask, "payloadData": payload}})
+}
+
+fn record_received(state: &OpState, request_id: &str, event: &WebSocketEvent) {
+    match event.kind {
+        // The transport does not expose the handshake headers.
+        "open" => record_cdp_event(state, request_id, "Network.webSocketHandshakeResponseReceived",
+            || serde_json::json!({"response": {"status": 101, "statusText": "Switching Protocols", "headers": {}}})),
+        "text" => record_cdp_event(state, request_id, "Network.webSocketFrameReceived",
+            || frame_params(1, false, event.text.clone().unwrap_or_default())),
+        "binary" => record_cdp_event(state, request_id, "Network.webSocketFrameReceived",
+            || frame_params(2, false, BASE64.encode(event.raw.as_deref().unwrap_or_default()))),
+        "error" => record_cdp_event(state, request_id, "Network.webSocketFrameError",
+            || serde_json::json!({"errorMessage": event.text.clone().unwrap_or_default()})),
+        "close" => record_cdp_event(state, request_id, "Network.webSocketClosed", || serde_json::json!({})),
+        _ => {}
     }
 }
 
@@ -243,7 +301,7 @@ async fn run_socket(
                     let _ = events.send(WebSocketEvent { text: Some(text), ..WebSocketEvent::new("text") });
                 }
                 Some(Ok(WebSocketFrame::Binary(data))) => {
-                    let _ = events.send(WebSocketEvent { data: Some(data.into()), ..WebSocketEvent::new("binary") });
+                    let _ = events.send(WebSocketEvent { raw: Some(data.clone()), data: Some(data.into()), ..WebSocketEvent::new("binary") });
                 }
                 Some(Ok(WebSocketFrame::Close(frame))) => {
                     // The library has queued the Close reply; flushing sends it.
@@ -301,6 +359,13 @@ pub fn op_websocket_create(
         realm.websocket_aborts.push(Arc::downgrade(&abort));
         (Transport::of(&realm), blocked.then(|| format!("{url} is blocked")))
     };
+    // Unique across navigations: a resource id is reused by the next document.
+    static NEXT_SOCKET_ID: AtomicUsize = AtomicUsize::new(1);
+    let request_id = format!("websocket-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
+    record_cdp_event(state, &request_id, "Network.webSocketCreated",
+        || serde_json::json!({"url": url, "initiator": {"type": "script"}}));
+    record_cdp_event(state, &request_id, "Network.webSocketWillSendHandshakeRequest",
+        || serde_json::json!({"request": {"headers": {}}}));
     let (commands, command_receiver) = mpsc::unbounded_channel();
     let (event_sender, events) = mpsc::unbounded_channel();
     let buffered = Arc::new(AtomicUsize::new(0));
@@ -323,6 +388,7 @@ pub fn op_websocket_create(
     Ok(state.resource_table.add(WebSocketResource {
         commands,
         events: AsyncRefCell::new(events),
+        request_id,
         buffered,
         cancel: CancelHandle::new(),
     }))
@@ -338,7 +404,9 @@ pub async fn op_websocket_next_event(
     let resource = state.borrow().resource_table.get::<WebSocketResource>(rid).ok()?;
     let cancel = RcRef::map(&resource, |resource| &resource.cancel);
     let mut events = RcRef::map(&resource, |resource| &resource.events).borrow_mut().await;
-    events.recv().or_cancel(cancel).await.ok().flatten()
+    let event = events.recv().or_cancel(cancel).await.ok().flatten()?;
+    record_received(&state.borrow(), &resource.request_id, &event);
+    Some(event)
 }
 
 /// Queue a message. `false` means the connection task has already ended and
@@ -347,9 +415,18 @@ pub async fn op_websocket_next_event(
 fn send(state: &mut OpState, rid: u32, bytes: usize, command: Command) -> bool {
     let Ok(resource) = state.resource_table.get::<WebSocketResource>(rid) else { return false };
     resource.buffered.fetch_add(bytes, Ordering::Relaxed);
+    let observed = state.borrow::<SharedState>().try_borrow().is_ok_and(|page| page.network_events_enabled);
+    let sent = match &command {
+        Command::Text(text) if observed => Some(frame_params(1, true, text.clone())),
+        Command::Binary(data) if observed => Some(frame_params(2, true, BASE64.encode(data))),
+        _ => None,
+    };
     if resource.commands.send(command).is_err() {
         resource.buffered.fetch_sub(bytes, Ordering::Relaxed);
         return false;
+    }
+    if let Some(sent) = sent {
+        record_cdp_event(state, &resource.request_id, "Network.webSocketFrameSent", || sent);
     }
     true
 }

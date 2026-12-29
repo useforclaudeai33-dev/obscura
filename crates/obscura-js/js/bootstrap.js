@@ -488,7 +488,7 @@ async function __runDynScriptTask(task) {
             const previousNid = globalThis.__currentScriptNid;
             globalThis.__currentScriptNid = task.nid;
             try { _executeClassicScript(body, task.inlineCode === undefined ? task.responseUrl || task.url : _documentBase()); }
-            catch(e) { console.error('Dynamic script error (' + task.url + '):', e.message); }
+            catch(e) { _reportUncaught(e); }
             finally { globalThis.__currentScriptNid = previousNid || 0; }
             resolve();
           };
@@ -983,6 +983,37 @@ const _consoleRemoteObject = (value) => {
   remote.objectId = _consoleObjectId(value);
   return remote;
 };
+// The error's own position, from the top frame of its stack.
+function _uncaughtPosition(error) {
+  try {
+    const frame = /(?:\(|at )([^()\s]+):(\d+):(\d+)\)?$/m.exec(String(error?.stack ?? ""));
+    if (frame) return { filename: frame[1], lineno: Number(frame[2]), colno: Number(frame[3]) };
+  } catch (_) {}
+  return {};
+}
+// HTML "report an exception": fire `error` at the global, then tell the
+// inspector and the console unless a listener canceled it. Browser callbacks
+// (timers, animation frames, listeners) end here instead of throwing, so the
+// rest of their task keeps running.
+let _reportingUncaught = false;
+function _reportUncaught(error) {
+  let message;
+  try { message = String(error?.message ?? error); }
+  catch (_) { message = "Uncaught exception"; }
+  let unhandled = true;
+  // An exception thrown by an `error` listener fires no further event.
+  if (!_reportingUncaught) {
+    _reportingUncaught = true;
+    try {
+      unhandled = _eventTargetDispatch(globalThis, new _browserErrorEvent("error",
+        { message, error, cancelable: true, ..._uncaughtPosition(error) }));
+    } finally { _reportingUncaught = false; }
+  }
+  if (unhandled) {
+    __obscuraCore.ops.op_report_browser_exception(error, globalThis.__obscura_frameId || 0);
+    _consoleFn("error", [error]);
+  }
+}
 const _consoleFn = (level, args) => {
   try {
     const text = args.map(a => {
@@ -1186,7 +1217,7 @@ globalThis.setTimeout = (fn, delay = 0, ...args) => {
       __obscuraPendingTimeoutDeadlines.delete(id);
       if (state.cancelled) return;
       _runTimerTask(taskNestingLevel, () => {
-        try { f(...args); } catch(e) { console.error("Timer error:", e); }
+        try { f(...args); } catch(e) { _reportUncaught(e); }
       });
     },
   );
@@ -1221,7 +1252,7 @@ globalThis.setInterval = (fn, delay = 0, ...args) => {
   const tick = () => {
     if (!_intervals.has(id)) return;
     _runTimerTask(taskNestingLevel, () => {
-      try { f(...args); } catch(e) { console.error("Interval error:", e); }
+      try { f(...args); } catch(e) { _reportUncaught(e); }
     });
     if (!_intervals.has(id)) return;
     const nextDelay = _timerDelayForNesting(normalizedDelay, taskNestingLevel);
@@ -1331,7 +1362,7 @@ function _runAnimationFrameBatch() {
       if (!batch.has(id)) continue;
       batch.delete(id);
       try { callback(timestamp); }
-      catch (e) { console.error("Animation frame error:", e); }
+      catch (e) { _reportUncaught(e); }
     }
   } finally {
     _rafRunningFrame = false;
@@ -1428,7 +1459,7 @@ function _browserPostedTaskRunOne(currentGeneration = _invalidPostedTaskGenerati
 
   __obscuraCore.ops.op_begin_render_task?.();
   try { callback(); }
-  catch (error) { console.error("Posted task error:", error); }
+  catch (error) { _reportUncaught(error); }
   finally {
     if (_browserPostedTaskQueues.some(queue => queue.length)) {
       _browserPostedTaskScheduleWake();
@@ -2225,15 +2256,21 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
     const eventHandler = target === globalThis ? _nativeEventHandler(target, 'on' + event.type) : null;
     if (typeof eventHandler === 'function') {
       try {
-        const result = eventHandler.call(target, event);
-        if (event.type === 'beforeunload' && _beforeUnloadValues.has(event)) {
+        // Window's `onerror` takes the error's details and cancels with `true`.
+        const isError = event.type === 'error' && event instanceof _browserErrorEvent;
+        const result = isError
+          ? eventHandler.call(target, event.message, event.filename, event.lineno, event.colno, event.error)
+          : eventHandler.call(target, event);
+        if (isError) {
+          if (result === true) event.preventDefault();
+        } else if (event.type === 'beforeunload' && _beforeUnloadValues.has(event)) {
           if (result != null) {
             event.preventDefault();
             if (event.returnValue === '') event.returnValue = result;
           }
         } else if (result === false) event.preventDefault();
       } catch (error) {
-        console.error(error);
+        _reportUncaught(error);
       }
     }
     const listeners = (_eventTargetListeners.get(target)?.get(String(event.type)) || []).slice();
@@ -2246,7 +2283,7 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
         if (typeof callback === "function") callback.call(target, event);
         else callback.handleEvent.call(callback, event);
       } catch (error) {
-        console.error(error);
+        _reportUncaught(error);
       }
       if (event._immediatePropagationStopped) break;
     }
@@ -2301,7 +2338,7 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
       try {
         if (inlineFn.call(target, event) === false) event.preventDefault();
       } catch (error) {
-        console.error(error);
+        _reportUncaught(error);
       }
     }
   }
@@ -2316,7 +2353,7 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
       if (typeof entry.callback === "function") entry.callback.call(target, event);
       else entry.callback.handleEvent.call(entry.callback, event);
     } catch (error) {
-      console.error(error);
+      _reportUncaught(error);
     }
     if (event._immediatePropagationStopped) break;
   }
@@ -2551,7 +2588,7 @@ function __prepareInsertedScript(script) {
   } else {
     globalThis.__currentScriptNid = script._nid;
     try { _executeClassicScript(code, _documentBase()); }
-    catch(e) { console.error('Dynamic inline script error:', e.message); }
+    catch(e) { _reportUncaught(e); }
     finally { globalThis.__currentScriptNid = prevNid || 0; }
   }
 }
@@ -4343,7 +4380,7 @@ class Animation {
     this._resolveFinished(this);
     const event = new Event('finish');
     this.dispatchEvent(event);
-    if (typeof this.onfinish === 'function') { try { this.onfinish.call(this, event); } catch (e) { console.error(e); } }
+    if (typeof this.onfinish === 'function') { try { this.onfinish.call(this, event); } catch (e) { _reportUncaught(e); } }
   }
   cancel() {
     if (this._finishTimer != null) clearTimeout(this._finishTimer);
@@ -4356,7 +4393,7 @@ class Animation {
     this._rejectFinished(new DOMException('The animation was canceled', 'AbortError'));
     const event = new Event('cancel');
     this.dispatchEvent(event);
-    if (typeof this.oncancel === 'function') { try { this.oncancel.call(this, event); } catch (e) { console.error(e); } }
+    if (typeof this.oncancel === 'function') { try { this.oncancel.call(this, event); } catch (e) { _reportUncaught(e); } }
     this._resetFinishedPromise();
   }
   reverse() { throw new DOMException('reverse() is not implemented for this animation', 'NotSupportedError'); }
@@ -8884,11 +8921,11 @@ class NetworkInformation {
     _demoteAuthorEvent(event);
     if (!event || !event.type) return true;
     for (const listener of this._listeners[event.type] || []) {
-      try { listener.call(this, event); } catch (error) { console.error(error); }
+      try { listener.call(this, event); } catch (error) { _reportUncaught(error); }
     }
     const handler = this["on" + event.type];
     if (typeof handler === "function") {
-      try { handler.call(this, event); } catch (error) { console.error(error); }
+      try { handler.call(this, event); } catch (error) { _reportUncaught(error); }
     }
     return !event.defaultPrevented;
   }
@@ -12922,20 +12959,11 @@ globalThis.KeyboardEvent = class extends Event {
 };
 globalThis.FocusEvent = class extends Event { constructor(t,o={}) { super(t,o);this.relatedTarget=o.relatedTarget||null; } };
 globalThis.InputEvent = class extends Event { constructor(t,o={}) { super(t,o);this.data=o.data||null;this.inputType=o.inputType||""; } };
-globalThis.ErrorEvent = class extends Event { constructor(t,o={}) { super(t,o);this.message=o.message||"";this.error=o.error||null; } };
+globalThis.ErrorEvent = class extends Event { constructor(t,o={}) { super(t,o);this.message=o.message||"";this.filename=o.filename||"";this.lineno=o.lineno||0;this.colno=o.colno||0;this.error=o.error===undefined?null:o.error; } };
 const _browserErrorEvent = globalThis.ErrorEvent;
-__obscuraCore.setReportExceptionCallback(error => {
-  // deno_core's default reporter terminates execution, discarding the rest of
-  // the microtask checkpoint. Browser callback errors must leave queued work live.
-  let message;
-  try { message = String(error?.message ?? error); }
-  catch (_) { message = "Uncaught exception"; }
-  const event = new _browserErrorEvent("error", { message, error, cancelable: true });
-  if (_eventTargetDispatch(globalThis, event)) {
-    __obscuraCore.ops.op_report_browser_exception(error, globalThis.__obscura_frameId || 0);
-    _consoleFn("error", [error]);
-  }
-});
+// deno_core's default reporter terminates execution, discarding the rest of
+// the microtask checkpoint.
+__obscuraCore.setReportExceptionCallback(_reportUncaught);
 globalThis.PointerEvent = class extends MouseEvent {
   constructor(t,o={}) {
     super(t,o);
@@ -14464,7 +14492,7 @@ globalThis.structuredClone = globalThis.structuredClone || ((v, options) => {
   }
   return _structuredClone(v, new Map());
 });
-globalThis.reportError = globalThis.reportError || ((e) => console.error(e));
+globalThis.reportError = globalThis.reportError || ((e) => _reportUncaught(e));
 
 // WHATWG Storage as a legacy platform object: a Proxy routes property access
 // (localStorage.foo, localStorage["foo"], delete, `in`, Object.keys) through
@@ -14858,7 +14886,7 @@ globalThis.atob = globalThis.atob || ((s) => {
       if (!event || !event.type) return true;
       const list = (listeners[String(event.type)] || []).slice();
       for (const callback of list) {
-        try { callback.call(nav, event); } catch (error) { console.error(error); }
+        try { callback.call(nav, event); } catch (error) { _reportUncaught(error); }
       }
       return !event.defaultPrevented;
     },
@@ -17605,12 +17633,12 @@ class _IframeDocument {
     const list = this._listeners && this._listeners[type];
     if (list) {
       for (const listener of list.slice()) {
-        try { listener.call(this, event); } catch (error) { console.error(error); }
+        try { listener.call(this, event); } catch (error) { _reportUncaught(error); }
       }
     }
     const handler = this['on' + type];
     if (typeof handler === 'function') {
-      try { handler.call(this, event); } catch (error) { console.error(error); }
+      try { handler.call(this, event); } catch (error) { _reportUncaught(error); }
     }
     return !event.defaultPrevented;
   }
@@ -17875,7 +17903,7 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin, transfer) {
       _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
         new MessageEvent('message', { data: clone, origin, source: globalThis })));
     } catch (error) {
-      console.error('message listener failed:', error && error.message || error);
+      _reportUncaught(error);
     }
   }, 0);
 }
@@ -18117,7 +18145,7 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
     _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
       new MessageEvent('message', { data: packet.v, origin, source, ports })));
   } catch (error) {
-    console.error('message listener failed:', error && error.message || error);
+    _reportUncaught(error);
   }
 };
 
@@ -19167,7 +19195,7 @@ const _canvasOperations = {
     }
     _scheduleAfter(0, () => {
       try { _canvasApply(callback, undefined, [blob]); }
-      catch (error) { console.error('Canvas callback error:', error); }
+      catch (error) { _reportUncaught(error); }
     });
   },
 };
@@ -19371,7 +19399,7 @@ globalThis.AudioScheduledSourceNode = class AudioScheduledSourceNode extends Aud
     this.#timer = setTimeout(() => {
       this.#timer = 0;
       const event = new Event('ended');
-      if (this.#onended) { try { this.#onended.call(this, event); } catch (e) { console.error(e); } }
+      if (this.#onended) { try { this.#onended.call(this, event); } catch (e) { _reportUncaught(e); } }
       this.dispatchEvent(event);
     }, Math.max(0, (this.#end - this.context.currentTime) * 1000));
   }
@@ -19503,7 +19531,7 @@ globalThis.BaseAudioContext = class BaseAudioContext extends EventTarget {
     this.#elapsed = this.currentTime; this.#since = _performanceNow(); this.#state = state;
     return Promise.resolve().then(() => {
       const event = new Event('statechange');
-      if (this.#onstatechange) { try { this.#onstatechange.call(this, event); } catch (e) { console.error(e); } }
+      if (this.#onstatechange) { try { this.#onstatechange.call(this, event); } catch (e) { _reportUncaught(e); } }
       this.dispatchEvent(event);
     });
   }
@@ -21746,7 +21774,7 @@ if (typeof FontFace === 'undefined') {
       this.dispatchEvent(event);
       const handler = this['on' + type];
       if (typeof handler === 'function') {
-        try { handler.call(this, event); } catch (error) { console.error(error); }
+        try { handler.call(this, event); } catch (error) { _reportUncaught(error); }
       }
     }
     _syncNative() {

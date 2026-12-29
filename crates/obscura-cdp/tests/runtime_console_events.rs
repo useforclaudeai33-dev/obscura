@@ -254,3 +254,55 @@ async fn runtime_events_only_reach_sessions_while_runtime_is_enabled() {
     assert_eq!(retained["result"]["value"], 0.0);
     assert!(events(&ctx, "Runtime.consoleAPICalled").is_empty());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn uncaught_callback_exceptions_reach_window_and_runtime() {
+    let mut ctx = CdpContext::new();
+    let (_, session) = create_and_attach(&mut ctx).await;
+    cdp(&mut ctx, 1, "Page.navigate", json!({"url": "data:text/html,<p>errors</p>", "waitUntil": "load"}), Some(&session)).await;
+    cdp(&mut ctx, 2, "Runtime.enable", json!({}), Some(&session)).await;
+    ctx.pending_events.clear();
+
+    let expression = r#"(async () => {
+        const seen = [], details = [];
+        const fail = name => { throw new Error(name); };
+        window.onerror = (...args) => {
+            details.push([args.length, typeof args[1], args[2] > 0, args[3] > 0, args[4].message === args[0]]);
+            return args[0] === 'canceled';
+        };
+        addEventListener('error', event => {
+            seen.push(event.message);
+            if (event.message === 'timer') throw new Error('nested');
+        });
+        setTimeout(() => fail('timer'), 0);
+        setTimeout(() => fail('canceled'), 0);
+        const interval = setInterval(() => { clearInterval(interval); fail('interval'); }, 1);
+        requestAnimationFrame(() => fail('frame'));
+        const target = new EventTarget();
+        target.addEventListener('probe', () => fail('target'));
+        let after = false;
+        target.addEventListener('probe', () => { after = true; });
+        target.dispatchEvent(new Event('probe'));
+        document.body.addEventListener('probe', () => fail('element'));
+        document.body.dispatchEvent(new Event('probe'));
+        reportError(new Error('reported'));
+        for (let i = 0; i < 500 && seen.length < 7; i++) await new Promise(resolve => setTimeout(resolve, 10));
+        return {seen: seen.sort(), after, details: [...new Set(details.map(JSON.stringify))]};
+    })()"#;
+    let result = cdp(&mut ctx, 3, "Runtime.evaluate",
+        json!({"expression": expression, "awaitPromise": true, "returnByValue": true}), Some(&session)).await;
+    assert_eq!(result["result"]["value"], json!({
+        "seen": ["canceled", "element", "frame", "interval", "reported", "target", "timer"],
+        "after": true,
+        "details": [r#"[5,"string",true,true,true]"#],
+    }), "{result}");
+
+    let mut thrown = events(&ctx, "Runtime.exceptionThrown").iter()
+        .map(|(_, params)| {
+            let text = params["exceptionDetails"]["exception"]["description"].as_str().unwrap();
+            text.lines().next().unwrap().trim_start_matches("Error: ").to_string()
+        })
+        .collect::<Vec<_>>();
+    thrown.sort();
+    assert_eq!(thrown, ["element", "frame", "interval", "nested", "reported", "target", "timer"]);
+}

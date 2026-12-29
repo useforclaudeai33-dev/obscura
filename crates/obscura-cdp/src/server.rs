@@ -930,9 +930,16 @@ fn run_connection(
             let default_context = Arc::new(
                 context_template.connection_copy("default".to_string()),
             );
-            let initial_cookies = default_context.cookie_jar.get_all_cookies();
-            let initial_local_storage = default_context.local_storage.isolated_snapshot();
-            let persisted_context = default_context.clone();
+            let profile_sync = persistence_context.storage_dir.is_some().then(|| {
+                Arc::new(std::sync::Mutex::new(ProfileSync {
+                    cookies: default_context.cookie_jar.get_all_cookies(),
+                    local_storage: default_context.local_storage.isolated_snapshot(),
+                    live: default_context.clone(),
+                    profile: persistence_context,
+                    profile_lock: persistence_lock,
+                    over_budget: false,
+                }))
+            });
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -995,6 +1002,23 @@ fn run_connection(
                     return;
                 }
             };
+            // Save while the connection is open too: a client that keeps one
+            // connection for hours loses nothing but the last few seconds when
+            // the process is killed. Off this thread, so pages never wait.
+            let (autosave_stop, autosave_stopped) = std::sync::mpsc::channel::<()>();
+            let autosave = profile_sync.clone().zip(autosave_interval()).and_then(|(sync, interval)| {
+                std::thread::Builder::new()
+                    .name("obscura-autosave".into())
+                    .spawn(move || {
+                        while autosave_stopped.recv_timeout(interval)
+                            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        {
+                            sync.lock().unwrap_or_else(|e| e.into_inner()).sync();
+                        }
+                    })
+                    .map_err(|error| warn!("storage is only saved on disconnect: {error}"))
+                    .ok()
+            });
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
                 // Run the processor in the connection future. A self-waking
@@ -1023,22 +1047,17 @@ fn run_connection(
             // Apply only this connection's cookie changes to the persistence
             // template. Unchanged cookies cannot overwrite another connection's
             // updates, while explicit deletes and replacements still persist.
-            if persistence_context.storage_dir.is_some() {
-                let _guard = persistence_lock.lock().unwrap_or_else(|e| e.into_inner());
-                merge_cookie_delta(
-                    &persistence_context.cookie_jar,
-                    &initial_cookies,
-                    &persisted_context.cookie_jar.get_all_cookies(),
-                );
-                merge_local_storage_delta(
-                    &persistence_context.local_storage,
-                    &initial_local_storage,
-                    &persisted_context.local_storage,
-                );
-                persistence_context.save_storage();
+            drop(autosave_stop);
+            if let Some(autosave) = autosave {
+                let _ = autosave.join();
+            }
+            if let Some(sync) = profile_sync {
+                let mut sync = sync.lock().unwrap_or_else(|e| e.into_inner());
+                sync.sync();
+                let _guard = sync.profile_lock.lock().unwrap_or_else(|e| e.into_inner());
+                sync.profile.save_storage();
             }
 
-            drop(persisted_context);
             let idle = slot_guard.release() == Some(0);
             release_connection_memory(idle);
         });
@@ -1051,11 +1070,52 @@ fn run_connection(
     }
 }
 
-fn merge_local_storage_delta(destination: &obscura_js::ops::OriginStorage,
-    initial: &obscura_js::ops::OriginStorage, current: &obscura_js::ops::OriginStorage) {
-    if !destination.merge_changes(initial, current) {
-        tracing::warn!("localStorage changes exceeded the persistent profile storage budget");
+/// How often an open connection's storage reaches the profile, in
+/// milliseconds; `0` saves only when the connection ends.
+fn autosave_interval() -> Option<std::time::Duration> {
+    let millis = std::env::var("OBSCURA_STORAGE_AUTOSAVE_MS").ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(5_000);
+    (millis > 0).then(|| std::time::Duration::from_millis(millis))
+}
+
+/// Carries one connection's storage changes into the shared profile.
+struct ProfileSync {
+    live: Arc<obscura_browser::BrowserContext>,
+    profile: Arc<obscura_browser::BrowserContext>,
+    profile_lock: Arc<std::sync::Mutex<()>>,
+    /// What the profile already received from this connection.
+    cookies: Vec<obscura_net::CookieInfo>,
+    local_storage: obscura_js::ops::OriginStorage,
+    over_budget: bool,
+}
+
+impl ProfileSync {
+    fn sync(&mut self) {
+        // Copy first: the page keeps writing while this runs, and a write
+        // after the copy has to count as a change next time.
+        let cookies = self.live.cookie_jar.get_all_cookies();
+        let local_storage = self.live.local_storage.snapshot_with_changes();
+        let _guard = self.profile_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cookies_changed = merge_cookie_delta(&self.profile.cookie_jar, &self.cookies, &cookies);
+        self.cookies = cookies;
+        if merge_local_storage_delta(&self.profile.local_storage, &self.local_storage, &local_storage) {
+            self.local_storage = local_storage;
+            self.over_budget = false;
+        } else if !std::mem::replace(&mut self.over_budget, true) {
+            tracing::warn!("localStorage changes exceeded the persistent profile storage budget");
+        }
+        self.profile.save_local_storage();
+        if cookies_changed {
+            self.profile.save_cookies();
+        }
     }
+}
+
+/// Returns false when a changed value did not fit the destination's budget.
+fn merge_local_storage_delta(destination: &obscura_js::ops::OriginStorage,
+    initial: &obscura_js::ops::OriginStorage, current: &obscura_js::ops::OriginStorage) -> bool {
+    destination.merge_changes(initial, current)
 }
 
 fn cookie_key(cookie: &obscura_net::CookieInfo) -> (String, String, String) {
@@ -1081,12 +1141,14 @@ fn merge_cookie_delta(
     destination: &obscura_net::CookieJar,
     initial: &[obscura_net::CookieInfo],
     current: &[obscura_net::CookieInfo],
-) {
+) -> bool {
     let initial: HashMap<_, _> = initial.iter().map(|cookie| (cookie_key(cookie), cookie)).collect();
     let current: HashMap<_, _> = current.iter().map(|cookie| (cookie_key(cookie), cookie)).collect();
 
+    let mut any = false;
     for (key, cookie) in &initial {
         if !current.contains_key(key) {
+            any = true;
             destination.delete_cookies_filtered(
                 &cookie.name,
                 &cookie.domain,
@@ -1102,7 +1164,9 @@ fn merge_cookie_delta(
             _ => Some((*cookie).clone()),
         })
         .collect();
+    any |= !changed.is_empty();
     destination.set_cookies_from_cdp(changed);
+    any
 }
 
 /// Turn away a connection that arrived while the server was at its limit.
@@ -1711,11 +1775,14 @@ fn emit_intercepted_request(
     });
     let subscribers = ctx.fetch_intercept.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type,
         intercepted.response.is_some());
-    emit_routed_intercepted_request(intercepted, route, loader.as_deref(), &observers, subscribers, reply_tx, intercepted_paused);
+    let body = ctx.get_page(&intercepted.page_id)
+        .and_then(|page| page.get_request_post_data(&intercepted.request_id));
+    emit_routed_intercepted_request(intercepted, body.as_deref(), route, loader.as_deref(), &observers, subscribers, reply_tx, intercepted_paused);
 }
 
 fn emit_routed_intercepted_request(
     intercepted: obscura_js::ops::InterceptedRequest,
+    post_data: Option<&[u8]>,
     route: Option<(&str, Option<String>)>,
     loader: Option<&str>,
     observers: &[String],
@@ -1738,13 +1805,16 @@ fn emit_routed_intercepted_request(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    let request = json!({
+    let mut request = json!({
         "url": intercepted.url,
         "method": intercepted.method,
         "headers": intercepted.headers,
         "initialPriority": "High",
         "referrerPolicy": "strict-origin-when-cross-origin",
     });
+    if let Some(body) = post_data {
+        crate::domains::page::add_post_data(&mut request, body);
+    }
     // The request itself was announced when it paused at the Request stage.
     if intercepted.response.is_some() {
         advance_fetch_intercept(PausedIntercept {
@@ -2634,7 +2704,9 @@ async fn process_capture_with_interception(
                     let subscribers = subscriptions.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type,
         intercepted.response.is_some());
                     let route = routes.get(&intercepted.page_id);
-                    emit_routed_intercepted_request(intercepted,
+                    // The page is parked in the command, so its request body is out
+                    // of reach here; `Network.getRequestPostData` still returns it.
+                    emit_routed_intercepted_request(intercepted, None,
                         route.map(|(frame, session, _)| (frame.as_str(), session.clone())), None,
                         route.map_or(&[][..], |(_, _, observers)| observers.as_slice()), subscribers, reply_tx, intercepted_paused);
                 }

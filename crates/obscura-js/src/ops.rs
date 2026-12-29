@@ -174,6 +174,45 @@ pub struct JsNetworkEvent {
     pub error_text: Option<String>,
 }
 
+/// Bodies of recent script-initiated requests, so CDP can report `postData`
+/// and answer `Network.getRequestPostData`. Bounded by count and total bytes.
+#[derive(Debug, Default)]
+pub struct RequestBodyCache {
+    entries: VecDeque<(String, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl RequestBodyCache {
+    const MAX_ENTRIES: usize = 64;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    pub fn insert(&mut self, request_id: String, body: Arc<[u8]>) {
+        if body.is_empty() || body.len() > Self::MAX_BYTES {
+            return;
+        }
+        self.bytes += body.len();
+        self.entries.push_back((request_id, body));
+        while self.entries.len() > Self::MAX_ENTRIES || self.bytes > Self::MAX_BYTES {
+            let Some((_, oldest)) = self.entries.pop_front() else { break };
+            self.bytes -= oldest.len();
+        }
+    }
+
+    pub fn get(&self, request_id: &str) -> Option<Arc<[u8]>> {
+        self.entries.iter().rev().find(|(id, _)| id == request_id).map(|(_, body)| body.clone())
+    }
+
+    pub fn append(&mut self, newer: Self) {
+        for (request_id, body) in newer.entries {
+            self.insert(request_id, body);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(feature = "render")]
 pub use obscura_render::ImageRequestProfile;
 
@@ -288,12 +327,20 @@ impl OriginStorage {
 
     /// Independent store; each origin stays shared until its first mutation.
     pub fn isolated_snapshot(&self) -> Self {
+        let snapshot = self.snapshot_with_changes();
+        snapshot.lock().changed.clear();
+        snapshot
+    }
+
+    /// A consistent copy that still knows which origins changed, so it can be
+    /// merged while the page keeps writing to the original.
+    pub fn snapshot_with_changes(&self) -> Self {
         let inner = self.lock();
         Self {
             inner: std::sync::Mutex::new(OriginStorageInner {
                 origins: inner.origins.clone(),
                 bytes: inner.bytes,
-                changed: HashSet::new(),
+                changed: inner.changed.clone(),
             }),
         }
     }
@@ -606,11 +653,14 @@ pub struct ObscuraState {
     // The CDP layer drains this after commands and autonomous event-loop turns.
     pub pending_runtime_events: VecDeque<RuntimeEvent>,
     pub runtime_events_enabled: bool,
+    /// A CDP session asked for Network events, which include page WebSockets.
+    pub network_events_enabled: bool,
     pub pending_console_messages: VecDeque<String>,
     pub console_messages_enabled: bool,
     pub runtime_exception_counter: u64,
     pub network_response_bodies: HashMap<String, CachedNetworkResponseBody>,
     pub network_response_body_order: VecDeque<String>,
+    pub network_request_bodies: RequestBodyCache,
     // Absolute URLs requested via JS fetch() / XHR (op_fetch_url), in request
     // order. Surfaced by `--dump assets` so resources pulled in by script, not
     // just static DOM attributes, are listed (issue #301).
@@ -940,11 +990,13 @@ impl ObscuraState {
             pending_binding_calls: Vec::new(),
             pending_runtime_events: VecDeque::new(),
             runtime_events_enabled: false,
+            network_events_enabled: false,
             pending_console_messages: VecDeque::new(),
             console_messages_enabled: false,
             runtime_exception_counter: 0,
             network_response_bodies: HashMap::new(),
             network_response_body_order: VecDeque::new(),
+            network_request_bodies: RequestBodyCache::default(),
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
             pending_frames: Vec::new(),
@@ -1061,6 +1113,8 @@ pub enum RuntimeEvent {
     Console(RuntimeConsoleEvent),
     Exception(RuntimeExceptionEvent),
     DocumentLifecycle { name: String, timestamp: f64 },
+    /// A `Network.webSocket*` event, ready to send.
+    WebSocket { method: &'static str, params: serde_json::Value },
 }
 
 pub(crate) fn node_is_script(dom: &DomTree, node_id: NodeId) -> bool {
@@ -5438,6 +5492,10 @@ async fn fetch_url_inner(
     }
     page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _page_in_flight = PageInFlightGuard(page_in_flight);
+    if !body.is_empty() {
+        let page = state.borrow().borrow::<SharedState>().clone();
+        page.borrow_mut().network_request_bodies.insert(request_id.clone(), body.as_slice().into());
+    }
     let mut network_guard = FetchNetworkGuard {
         state: Rc::downgrade(state.borrow().borrow::<SharedState>()),
         event: Some(JsNetworkEvent {

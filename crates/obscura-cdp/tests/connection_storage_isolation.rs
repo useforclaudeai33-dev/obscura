@@ -71,6 +71,8 @@ async fn wait_for_cookie(dir: &Path, name: &str) {
 }
 
 async fn connection_storage_isolation(a_closes_first: bool) {
+    // The order below is about what each disconnect saves.
+    std::env::set_var("OBSCURA_STORAGE_AUTOSAVE_MS", "0");
     let fixture = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", fixture.local_addr().unwrap());
     let url = format!("{origin}/");

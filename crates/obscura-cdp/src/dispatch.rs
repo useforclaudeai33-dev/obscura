@@ -96,6 +96,8 @@ pub struct CdpContext {
     /// Sessions that called Runtime.enable. Console and exception events are
     /// page-scoped but only delivered to these subscribers.
     pub runtime_enabled_sessions: HashSet<String>,
+    /// Sessions that sent `Network.enable`: the ones that get WebSocket events.
+    pub network_enabled_sessions: HashSet<String>,
     /// Page.setLifecycleEventsEnabled subscriptions, independent of Runtime.
     pub(crate) lifecycle_enabled_sessions: HashSet<String>,
     /// Reached phases of the current main-frame document, retained for late
@@ -212,6 +214,7 @@ impl CdpContext {
             preload_script_pages: HashMap::new(),
             binding_sessions: HashMap::new(),
             runtime_enabled_sessions: HashSet::new(),
+            network_enabled_sessions: HashSet::new(),
             lifecycle_enabled_sessions: HashSet::new(),
             lifecycle_timestamps: HashMap::new(),
             pending_load_sessions: HashMap::new(),
@@ -362,13 +365,14 @@ impl CdpContext {
     }
 
     pub(crate) fn refresh_runtime_event_collection(&self, page_id: &str) {
-        let enabled = self.runtime_enabled_sessions.iter().any(|session_id| {
+        let enabled = |sessions: &HashSet<String>| sessions.iter().any(|session_id| {
             self.sessions
                 .get(session_id)
                 .is_some_and(|owner| owner == page_id)
         });
         if let Some(page) = self.get_page(page_id) {
-            page.set_runtime_events_enabled(enabled);
+            page.set_runtime_events_enabled(enabled(&self.runtime_enabled_sessions));
+            page.set_network_events_enabled(enabled(&self.network_enabled_sessions));
         }
     }
 
@@ -412,6 +416,7 @@ impl CdpContext {
         for session_id in &removed_sessions {
             self.fetch_intercept.remove_session(&Some(session_id.clone()));
             self.runtime_enabled_sessions.remove(session_id);
+            self.network_enabled_sessions.remove(session_id);
             self.lifecycle_enabled_sessions.remove(session_id);
         }
         if let Some(context_ids) = self.page_contexts.remove(id) {
@@ -810,6 +815,7 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Network.deleteCookies"
             | "Network.clearBrowserCookies"
             | "Network.getResponseBody"
+            | "Network.getRequestPostData"
             | "Fetch.continueRequest"
             | "Fetch.fulfillRequest"
             | "Fetch.failRequest"
@@ -1027,7 +1033,9 @@ pub(crate) fn drain_runtime_events(ctx: &mut CdpContext) {
     }
 
     let mut page_to_sessions: HashMap<&str, Vec<&str>> = HashMap::new();
-    for session_id in ctx.runtime_enabled_sessions.union(&ctx.lifecycle_enabled_sessions) {
+    let subscribed: HashSet<&String> = ctx.runtime_enabled_sessions.iter()
+        .chain(&ctx.lifecycle_enabled_sessions).chain(&ctx.network_enabled_sessions).collect();
+    for session_id in subscribed {
         if let Some(page_id) = ctx.sessions.get(session_id) {
             page_to_sessions
                 .entry(page_id.as_str())
@@ -1045,10 +1053,10 @@ pub(crate) fn drain_runtime_events(ctx: &mut CdpContext) {
         };
         let execution_context_id = ctx.default_context_id(&page_id).unwrap_or(1);
         for runtime_event in runtime_events {
-            let subscribers = if matches!(&runtime_event, obscura_js::ops::RuntimeEvent::DocumentLifecycle { .. }) {
-                &ctx.lifecycle_enabled_sessions
-            } else {
-                &ctx.runtime_enabled_sessions
+            let subscribers = match &runtime_event {
+                obscura_js::ops::RuntimeEvent::DocumentLifecycle { .. } => &ctx.lifecycle_enabled_sessions,
+                obscura_js::ops::RuntimeEvent::WebSocket { .. } => &ctx.network_enabled_sessions,
+                _ => &ctx.runtime_enabled_sessions,
             };
             for session_id in sessions {
                 if !subscribers.contains(*session_id) {
@@ -1064,6 +1072,7 @@ pub(crate) fn drain_runtime_events(ctx: &mut CdpContext) {
                             "timestamp": timestamp,
                         }),
                     ),
+                    obscura_js::ops::RuntimeEvent::WebSocket { method, params } => (*method, params.clone()),
                     obscura_js::ops::RuntimeEvent::Console(event) => (
                         "Runtime.consoleAPICalled",
                         json!({

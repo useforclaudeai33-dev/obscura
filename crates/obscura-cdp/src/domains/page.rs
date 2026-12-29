@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_browser::lifecycle::WaitUntil;
 use serde_json::{json, Value};
 
@@ -937,7 +938,7 @@ pub fn emit_navigation_events(
         if !net_event.intercepted {
         ctx.pending_events.push(CdpEvent {
             method: "Network.requestWillBeSent".into(),
-            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": network_request(ctx, page_id, net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
             session_id: es.clone(),
         });
         }
@@ -978,7 +979,7 @@ pub fn emit_navigation_events(
         if Some(i) != nav_idx && !net_event.intercepted {
             ctx.pending_events.push(CdpEvent {
                 method: "Network.requestWillBeSent".into(),
-                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": network_request(ctx, page_id, net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
                 session_id: es.clone(),
             });
         }
@@ -1209,11 +1210,7 @@ pub(crate) fn emit_runtime_network_events(
                     "requestId": request_id,
                     "loaderId": loader_id,
                     "documentURL": page_url,
-                    "request": {
-                        "url": network_event.url,
-                        "method": network_event.method,
-                        "headers": network_event.headers,
-                    },
+                    "request": network_request(ctx, page_id, network_event),
                     "timestamp": network_event.timestamp,
                     "wallTime": network_event.timestamp,
                     "initiator": {"type": "script"},
@@ -1259,6 +1256,33 @@ pub(crate) fn emit_runtime_network_events(
         });
     }
     fan_out_network_events(ctx, page_id, session_id, event_start);
+}
+
+/// Describe a request's body in its `Network.Request`. As in Chrome, one over
+/// 64 KiB is only announced; `Network.getRequestPostData` returns it.
+pub(crate) fn add_post_data(request: &mut Value, body: &[u8]) {
+    const MAX_INLINE_POST_DATA: usize = 65_536;
+    request["hasPostData"] = json!(true);
+    if body.len() <= MAX_INLINE_POST_DATA {
+        request["postDataEntries"] = json!([{"bytes": BASE64.encode(body)}]);
+        if let Ok(text) = std::str::from_utf8(body) {
+            request["postData"] = json!(text);
+        }
+    }
+}
+
+/// The `Network.Request` of a completed request.
+fn network_request(ctx: &CdpContext, page_id: &str, event: &obscura_browser::NetworkEvent) -> Value {
+    let mut request = json!({"url": event.url, "method": event.method, "headers": event.headers});
+    // A redirect may have turned the request into a bodyless GET.
+    if matches!(event.method.as_str(), "GET" | "HEAD") {
+        return request;
+    }
+    let body = ctx.get_page(page_id).and_then(|page| page.get_request_post_data(&event.request_id));
+    if let Some(body) = body {
+        add_post_data(&mut request, &body);
+    }
+    request
 }
 
 fn network_loading_failed(

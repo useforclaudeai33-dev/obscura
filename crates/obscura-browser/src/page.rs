@@ -336,6 +336,7 @@ pub struct Page {
     pub network_events: Vec<NetworkEvent>,
     response_bodies: std::collections::HashMap<String, CachedNetworkResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
+    request_bodies: obscura_js::ops::RequestBodyCache,
     network_event_counter: u32,
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
@@ -351,6 +352,7 @@ pub struct Page {
     /// Page-owned so the subscription survives replacement of the JS runtime
     /// during navigation.
     runtime_events_enabled: std::cell::Cell<bool>,
+    network_events_enabled: std::cell::Cell<bool>,
     console_messages_enabled: std::cell::Cell<bool>,
     pending_frame_work: std::collections::VecDeque<PendingFrameWork>,
     /// Document-owned HTML script preparation flags saved while the V8 realm
@@ -1510,6 +1512,7 @@ impl Page {
             network_events: Vec::new(),
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
+            request_bodies: obscura_js::ops::RequestBodyCache::default(),
             network_event_counter: 0,
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
@@ -1518,6 +1521,7 @@ impl Page {
             intercept_tx: None,
             preload_scripts: Vec::new(),
             runtime_events_enabled: std::cell::Cell::new(false),
+            network_events_enabled: std::cell::Cell::new(false),
             console_messages_enabled: std::cell::Cell::new(false),
             pending_frame_work: std::collections::VecDeque::new(),
             suspended_started_script_ids: Vec::new(),
@@ -2559,6 +2563,7 @@ impl Page {
         #[cfg(feature = "render")]
         rt.set_intercept_block_patterns(self.intercept_block_patterns.clone());
         rt.set_runtime_events_enabled(self.runtime_events_enabled.get());
+        rt.set_network_events_enabled(self.network_events_enabled.get());
         rt.set_console_messages_enabled(self.console_messages_enabled.get());
 
         if let Some(dom) = self.dom.take() {
@@ -5748,10 +5753,11 @@ impl Page {
     /// is drained, so calling this repeatedly does not duplicate events. The
     /// fetch-{N} request id is preserved so Network.getResponseBody resolves.
     pub fn sync_js_network_events(&mut self) {
-        let events = match self.js.as_ref() {
-            Some(js) => js.take_js_network_events(),
+        let (events, bodies) = match self.js.as_ref() {
+            Some(js) => (js.take_js_network_events(), js.take_network_request_bodies()),
             None => return,
         };
+        self.request_bodies.append(bodies);
         for ev in events {
             self.network_events.push(NetworkEvent {
                 request_id: ev.request_id,
@@ -6173,6 +6179,13 @@ impl Page {
         Some(StoredResponseBody { body, base64_encoded })
     }
 
+    /// The body a script-initiated request was sent with. `None` for a
+    /// request without one, and for one that is no longer retained.
+    pub fn get_request_post_data(&self, request_id: &str) -> Option<Arc<[u8]>> {
+        self.request_bodies.get(request_id)
+            .or_else(|| self.js.as_ref()?.get_network_request_body(request_id))
+    }
+
     pub fn get_response_body_for_cdp(&self, request_id: &str) -> Option<StoredNetworkResponseBody> {
         self.response_bodies.get(request_id).map(CachedNetworkResponseBody::decoded).or_else(|| {
             self.js.as_ref()?.get_network_response_body(request_id)
@@ -6210,6 +6223,7 @@ impl Page {
     pub fn clear_response_bodies(&mut self) {
         self.response_bodies.clear();
         self.response_body_order.clear();
+        self.request_bodies.clear();
         if let Some(js) = &self.js {
             js.clear_network_response_bodies();
         }
@@ -6375,6 +6389,13 @@ impl Page {
         self.runtime_events_enabled.set(enabled);
         if let Some(js) = &self.js {
             js.set_runtime_events_enabled(enabled);
+        }
+    }
+
+    pub fn set_network_events_enabled(&self, enabled: bool) {
+        self.network_events_enabled.set(enabled);
+        if let Some(js) = &self.js {
+            js.set_network_events_enabled(enabled);
         }
     }
 

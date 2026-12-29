@@ -1748,6 +1748,19 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().runtime_events_enabled = enabled;
     }
 
+    pub fn set_network_events_enabled(&self, enabled: bool) {
+        self.state.borrow_mut().network_events_enabled = enabled;
+    }
+
+    pub fn get_network_request_body(&self, request_id: &str) -> Option<Arc<[u8]>> {
+        self.state.borrow().network_request_bodies.get(request_id)
+    }
+
+    /// Move the retained request bodies out, in request order.
+    pub fn take_network_request_bodies(&self) -> crate::ops::RequestBodyCache {
+        std::mem::take(&mut self.state.borrow_mut().network_request_bodies)
+    }
+
     pub fn set_console_messages_enabled(&self, enabled: bool) {
         self.state.borrow_mut().console_messages_enabled = enabled;
     }
@@ -1803,6 +1816,7 @@ impl ObscuraJsRuntime {
         let mut state = self.state.borrow_mut();
         state.network_response_bodies.clear();
         state.network_response_body_order.clear();
+        state.network_request_bodies.clear();
     }
 
     /// Wire up the interception channel without enabling interception.
