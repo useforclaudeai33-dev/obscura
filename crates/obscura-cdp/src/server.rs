@@ -3412,7 +3412,7 @@ mod tests {
             let (server_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
             let processor = tokio::task::spawn_local(super::cdp_processor(server_rx, std::sync::Arc::new(context),
-                std::sync::Arc::new(tokio::sync::Notify::new()), Default::default()));
+                std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(), None));
             server_tx.send(super::ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
             reply_rx.recv().await.unwrap();
             let send = |value: serde_json::Value| {
@@ -4107,7 +4107,7 @@ mod tests {
                     server_rx,
                     default_context,
                     shutdown,
-                    Default::default(),
+                    Default::default(), None,
                 ));
 
                 server_tx
@@ -4245,7 +4245,7 @@ mod tests {
                     server_rx,
                     default_context,
                     shutdown,
-                    Default::default(),
+                    Default::default(), None,
                 ));
 
                 server_tx
@@ -4466,7 +4466,7 @@ mod tests {
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
             let context = crate::dispatch::CdpContext::new().default_context;
             let processor = tokio::task::spawn_local(super::cdp_processor(
-                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(), None,
             ));
             server_tx.send(super::ServerMessage::NewConnection {
                 reply_tx: reply_tx.clone(),
@@ -4563,7 +4563,7 @@ mod tests {
             let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
             let processor = tokio::task::spawn_local(cdp_processor(
                 server_rx, CdpContext::new().default_context,
-                std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+                std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(), None,
             ));
             server_tx.send(ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
             reply_rx.recv().await.unwrap();
@@ -4655,7 +4655,7 @@ mod tests {
             let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
             let context = CdpContext::new().default_context;
             let processor = tokio::task::spawn_local(cdp_processor(
-                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(), None,
             ));
             server_tx.send(ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
             reply_rx.recv().await.unwrap();
@@ -4793,7 +4793,7 @@ mod tests {
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
             let context = crate::dispatch::CdpContext::new().default_context;
             let processor = tokio::task::spawn_local(super::cdp_processor(
-                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(), None,
             ));
             server_tx.send(super::ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
             reply_rx.recv().await.unwrap();
