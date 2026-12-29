@@ -62,7 +62,7 @@ async fn a_client_answers_dialogs_and_leaving_releases_the_page() {
             (20, "confirm()", "confirm", "", "", json!({"accept": false}), json!(false)),
             (30, "prompt('Name', 'draft')", "prompt", "Name", "draft", json!({"accept": true, "promptText": "new"}), json!("new")),
             (40, "prompt('Name')", "prompt", "Name", "", json!({"accept": false}), Value::Null),
-            (50, "alert('Done'); 7", "alert", "Done", "", json!({"accept": true}), json!(7)),
+            (50, "alert('Done'); 'next'", "alert", "Done", "", json!({"accept": true}), json!("next")),
         ] {
             send(&mut client, id, "Runtime.evaluate", json!({"expression": expression, "returnByValue": true}), &session).await;
             let opening = until(&mut client, |message| message["method"] == "Page.javascriptDialogOpening").await;
