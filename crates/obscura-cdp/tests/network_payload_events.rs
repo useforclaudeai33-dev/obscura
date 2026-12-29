@@ -28,8 +28,9 @@ async fn evaluate(ctx: &mut CdpContext, expression: &str) -> Value {
     result["result"]["value"].clone()
 }
 
-/// Answers every request with `ok` once its whole body has arrived.
-async fn http_server() -> String {
+/// Serves `page` at `/`, and answers other requests with `ok` once their
+/// whole body has arrived.
+async fn http_server(page: &'static str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -48,23 +49,24 @@ async fn http_server() -> String {
                         .unwrap_or(0);
                     if request.len() >= head + 4 + length { break; }
                 }
-                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                let body = if request.starts_with(b"GET / ") { page } else { "ok" };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
             });
         }
     });
     base
 }
 
-async fn context() -> (CdpContext, String) {
+async fn context(page: &'static str) -> CdpContext {
     std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
-    let base = http_server().await;
+    let base = http_server(page).await;
     let mut ctx = CdpContext::new();
     let page_id = ctx.create_page();
     ctx.sessions.insert(SESSION.into(), page_id);
     cdp(&mut ctx, "Network.enable", json!({})).await;
-    cdp(&mut ctx, "Page.navigate", json!({"url": format!("{base}/"), "waitUntil": "load"})).await;
-    ctx.pending_events.clear();
-    (ctx, base)
+    cdp(&mut ctx, "Page.navigate", json!({"url": format!("{base}/"), "waitUntil": "networkidle0"})).await;
+    ctx
 }
 
 fn sent<'a>(ctx: &'a CdpContext, path: &str) -> &'a Value {
@@ -76,8 +78,8 @@ fn sent<'a>(ctx: &'a CdpContext, path: &str) -> &'a Value {
 
 #[tokio::test(flavor = "current_thread")]
 async fn script_request_bodies_are_reported_and_retrievable() {
-    let (mut ctx, _) = context().await;
-    evaluate(&mut ctx, r#"(async () => {
+    // Requests made while the document loads are reported with the navigation.
+    let mut ctx = context(r#"<script>globalThis.done = (async () => {
         const post = (path, body) => fetch(path, {method: 'POST', body}).then(response => response.text());
         await post('/text', 'name=caf\u00e9');
         await post('/binary', new Uint8Array([0, 200, 255]));
@@ -91,8 +93,8 @@ async fn script_request_bodies_are_reported_and_retrievable() {
             xhr.send('{"a":1}');
         });
         return true;
-    })()"#).await;
-    evaluate(&mut ctx, "1").await;
+    })()</script>"#).await;
+    assert_eq!(evaluate(&mut ctx, "globalThis.done").await, true);
 
     let text = sent(&ctx, "/text")["request"].clone();
     assert_eq!(text["hasPostData"], true);
@@ -153,7 +155,8 @@ fn exchange(url: &str) -> String {
 
 #[tokio::test(flavor = "current_thread")]
 async fn page_websockets_emit_network_events() {
-    let (mut ctx, _) = context().await;
+    let mut ctx = context("<p>sockets</p>").await;
+    ctx.pending_events.clear();
     let url = echo_server().await;
     evaluate(&mut ctx, &exchange(&url)).await;
     evaluate(&mut ctx, "1").await;

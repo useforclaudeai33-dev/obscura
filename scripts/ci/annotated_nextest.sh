@@ -12,7 +12,7 @@ escape() {
 }
 if [ "$status" != 0 ]; then
   failed="$(grep -E '^ +(FAIL|SIGABRT|SIGSEGV|TIMEOUT|ABORT) ' "$log" | sort -u | head -c 3500 || true)"
-  detail="$(grep -E -A12 '^error|panicked at' "$log" | head -c 7000 || true)"
+  detail="$(grep -E -A12 '^error|panicked at|std(out|err) ─|# Fatal|# Check' "$log" | head -c 7000 || true)"
   echo "::error title=Failed tests::$(escape "$failed")"
   echo "::error title=Failure detail::$(escape "$detail")"
 fi
