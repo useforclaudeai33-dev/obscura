@@ -319,8 +319,79 @@ struct NodeAllocationGenerations {
     incomplete_document: bool,
 }
 
+/// Slots per page, a compromise between the memory one surviving node keeps
+/// alive and the page table's size.
+const ARENA_PAGE: usize = 32;
+
+struct ArenaPage {
+    slots: Box<[Option<Node>; ARENA_PAGE]>,
+    live: u8,
+}
+
+impl ArenaPage {
+    fn empty() -> Self {
+        ArenaPage { slots: Box::new([const { None }; ARENA_PAGE]), live: 0 }
+    }
+}
+
+/// Node storage indexed by `NodeId`. Ids released for good are never handed
+/// out again, so a page that keeps replacing its content uses up indices
+/// without end. Pages whose nodes are all gone give their memory back, and
+/// growing never copies the nodes there are.
+pub(crate) struct NodeArena {
+    pages: Vec<Option<ArenaPage>>,
+    len: usize,
+}
+
+impl NodeArena {
+    fn new(first: Node) -> Self {
+        let mut arena = NodeArena { pages: Vec::new(), len: 0 };
+        let index = arena.reserve();
+        arena.set(index, first);
+        arena
+    }
+
+    /// Every index ever handed out, including the released ones.
+    pub(crate) fn len(&self) -> usize { self.len }
+
+    /// A new, still empty slot.
+    fn reserve(&mut self) -> usize {
+        self.len += 1;
+        self.len - 1
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&Option<Node>> {
+        self.pages.get(index / ARENA_PAGE)?.as_ref().map(|page| &page.slots[index % ARENA_PAGE])
+    }
+
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Option<Node>> {
+        self.pages.get_mut(index / ARENA_PAGE)?.as_mut().map(|page| &mut page.slots[index % ARENA_PAGE])
+    }
+
+    fn set(&mut self, index: usize, node: Node) {
+        let at = index / ARENA_PAGE;
+        if at >= self.pages.len() { self.pages.resize_with(at + 1, || None); }
+        let page = self.pages[at].get_or_insert_with(ArenaPage::empty);
+        if page.slots[index % ARENA_PAGE].replace(node).is_none() { page.live += 1; }
+    }
+
+    fn clear(&mut self, index: usize) {
+        let Some(entry) = self.pages.get_mut(index / ARENA_PAGE) else { return };
+        let Some(page) = entry else { return };
+        if page.slots[index % ARENA_PAGE].take().is_some() { page.live -= 1; }
+        if page.live == 0 { *entry = None; }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Option<Node>> {
+        self.pages.iter().flatten().flat_map(|page| page.slots.iter())
+    }
+
+    #[cfg(test)]
+    fn page_count(&self) -> usize { self.pages.iter().flatten().count() }
+}
+
 pub(crate) struct DomTreeInner {
-    pub(crate) nodes: Vec<Option<Node>>,
+    pub(crate) nodes: NodeArena,
     pub(crate) free_list: Vec<u32>,
     /// Slots emptied by `release_detached_trees`. Their ids are never handed
     /// out again, so an id a caller kept can only miss, not name another node.
@@ -377,7 +448,7 @@ impl DomTree {
             form_cache_generation: Arc::new(AtomicU64::new(0)),
             form_cache_observers: RefCell::new(Vec::new()),
             inner: RefCell::new(DomTreeInner {
-                nodes: vec![Some(doc_node)],
+                nodes: NodeArena::new(doc_node),
                 free_list: Vec::new(),
                 retired_slots: 0,
                 discarded: Vec::new(),
@@ -1018,9 +1089,7 @@ impl DomTree {
             generations.reused.insert(NodeId(slot), generation);
             NodeId(slot)
         } else {
-            let idx = inner.nodes.len() as u32;
-            inner.nodes.push(None);
-            NodeId(idx)
+            NodeId(inner.nodes.reserve() as u32)
         };
 
         if let NodeData::Element { ref name, ref attrs, .. } = data {
@@ -1035,7 +1104,7 @@ impl DomTree {
             }
         }
 
-        inner.nodes[id.index()] = Some(Node {
+        inner.nodes.set(id.index(), Node {
             id,
             connected: false,
             parent: None,
@@ -1445,7 +1514,7 @@ impl DomTree {
                 if let Some(metadata) = inner.node_generations.as_mut() {
                     metadata.parser_started_scripts.remove(&id);
                 }
-                inner.nodes[id.index()] = None;
+                inner.nodes.clear(id.index());
                 if reuse {
                     inner.free_list.push(id.0);
                 } else {
@@ -1732,7 +1801,7 @@ impl DomTree {
         }).flatten()
     }
 
-    fn ordinary_ancestor(nodes: &[Option<Node>], ancestor: NodeId, node: NodeId) -> bool {
+    fn ordinary_ancestor(nodes: &NodeArena, ancestor: NodeId, node: NodeId) -> bool {
         let mut current = Some(node);
         for _ in 0..=nodes.len() {
             let Some(id) = current else { return false };
@@ -3101,6 +3170,29 @@ mod tests {
     }
 
     #[test]
+    fn replaced_content_gives_its_memory_back_without_reusing_ids() {
+        let tree = DomTree::new();
+        let text = || tree.new_node(NodeData::Text { contents: "x".into() });
+        let kept = text();
+        tree.append_child(tree.document(), kept);
+        let pages = tree.inner.borrow().nodes.page_count();
+        let mut last = kept;
+        for _ in 0..100 {
+            let batch: Vec<_> = (0..100).map(|_| text()).collect();
+            assert!(batch.iter().all(|id| id.index() > last.index()));
+            last = batch[99];
+            assert_eq!(tree.release_detached_trees(&batch, &HashSet::new()).len(), 100);
+            assert!(tree.get_node(batch[0]).is_none());
+        }
+        assert_eq!(tree.len(), 2);
+        assert!(tree.get_node(kept).is_some());
+        let inner = tree.inner.borrow();
+        assert_eq!(inner.nodes.len(), 10_002);
+        assert!(inner.nodes.page_count() <= pages + 1);
+        assert_eq!(inner.nodes.iter().flatten().count(), 2);
+    }
+
+    #[test]
     fn remove_out_of_range_id_is_a_noop() {
         let tree = DomTree::new();
         // Direct indexing into `nodes` panicked out-of-bounds for an id past the
@@ -3837,7 +3929,7 @@ mod tests {
         // Forge a sibling cycle a -> a that append_child never produces.
         {
             let mut inner = tree.inner.borrow_mut();
-            inner.nodes[a.index()].as_mut().unwrap().next_sibling = Some(a);
+            inner.nodes.get_mut(a.index()).unwrap().as_mut().unwrap().next_sibling = Some(a);
         }
 
         let node_count = tree.inner.borrow().nodes.len();
@@ -3870,7 +3962,7 @@ mod tests {
         // Forge a parent cycle child -> child.
         {
             let mut inner = tree.inner.borrow_mut();
-            inner.nodes[child.index()].as_mut().unwrap().parent = Some(child);
+            inner.nodes.get_mut(child.index()).unwrap().as_mut().unwrap().parent = Some(child);
         }
 
         let node_count = tree.inner.borrow().nodes.len();
