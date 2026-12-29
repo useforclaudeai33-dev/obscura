@@ -639,15 +639,34 @@ const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 /// Windows wakes sleeping threads on a 15.6 ms tick by default, which turns a
 /// 16 ms frame into a 31 ms one. Browsers ask for a 1 ms tick while they run;
-/// Windows drops the request when the process exits.
+/// Windows drops the request when the process exits. Windows 11 also ignores
+/// the request of a process without a visible window whenever it sees fit,
+/// which a headless browser always is, so opt out of that as well.
 #[cfg(windows)]
 fn request_fine_timers() {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct PowerThrottling { version: u32, control: u32, state: u32 }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const IGNORE_TIMER_RESOLUTION: u32 = 4;
     #[link(name = "winmm")]
     unsafe extern "system" {
         fn timeBeginPeriod(period_ms: u32) -> u32;
     }
-    // SAFETY: a plain Win32 call which takes no pointers.
-    unsafe { timeBeginPeriod(1) };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessInformation(process: *mut c_void, class: i32, info: *const c_void, size: u32) -> i32;
+    }
+    let keep = PowerThrottling { version: 1, control: IGNORE_TIMER_RESOLUTION, state: 0 };
+    // SAFETY: the current-process pseudo handle is always valid, and `keep`
+    // outlives the call. Windows 10 rejects the unknown flag, which it does
+    // not need, and changes nothing.
+    unsafe {
+        timeBeginPeriod(1);
+        SetProcessInformation(GetCurrentProcess(), PROCESS_POWER_THROTTLING,
+            (&raw const keep).cast(), size_of::<PowerThrottling>() as u32);
+    }
 }
 
 #[cfg(not(windows))]
