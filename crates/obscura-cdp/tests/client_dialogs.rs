@@ -70,10 +70,21 @@ async fn a_client_answers_dialogs_and_leaving_releases_the_page() {
             let shown = &opening["params"];
             assert_eq!((&shown["type"], &shown["message"], &shown["defaultPrompt"]), (&json!(kind), &json!(message), &json!(default)));
             send(&mut client, id + 1, "Page.handleJavaScriptDialog", answer.clone(), &session).await;
-            reply(&mut client, id + 1).await;
-            let closed = until(&mut client, |message| message["method"] == "Page.javascriptDialogClosed").await;
-            assert_eq!(closed["params"]["result"], answer["accept"]);
-            assert_eq!(reply(&mut client, id).await["result"]["value"], value, "{expression}");
+            // The socket thread confirms the answer while the page thread goes
+            // on, so the confirmation may arrive before or after the rest.
+            let (mut confirmed, mut closed, mut result) = (None, None, None);
+            while confirmed.is_none() || closed.is_none() || result.is_none() {
+                let message = until(&mut client, |message| message["id"] == id || message["id"] == id + 1
+                    || message["method"] == "Page.javascriptDialogClosed").await;
+                assert!(message.get("error").is_none(), "{message}");
+                if message["id"] == id + 1 { confirmed = Some(()); }
+                else if message["id"] == id {
+                    assert!(closed.is_some(), "the script went on before its dialog closed");
+                    result = Some(message["result"]["result"]["value"].clone());
+                } else { closed = Some(message["params"]["result"].clone()); }
+            }
+            assert_eq!(closed, Some(answer["accept"].clone()));
+            assert_eq!(result, Some(value), "{expression}");
         }
 
         send(&mut client, 60, "Page.handleJavaScriptDialog", json!({"accept": true}), &session).await;
