@@ -58,6 +58,8 @@ pub struct CdpContext {
     pub pages: Vec<Page>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
     pub(crate) interrupt_routes: InterruptRoutes,
+    /// Given to every page this connection creates.
+    pub(crate) dialog_handler: Option<obscura_js::ops::DialogHandler>,
     /// Current document loader per page. Navigation events and later
     /// script-initiated Network events must share this id; inventing a loader
     /// for each fetch breaks DevTools request grouping.
@@ -193,6 +195,7 @@ impl CdpContext {
             pages: Vec::new(),
             sessions: HashMap::new(),
             interrupt_routes: Default::default(),
+            dialog_handler: None,
             current_loader_ids: HashMap::new(),
             nav_events_emitted: std::collections::HashSet::new(),
             announced_frames: HashMap::new(),
@@ -285,6 +288,7 @@ impl CdpContext {
         self.page_counter += 1;
         let page_id = format!("page-{}", self.page_counter);
         let mut page = Page::new(page_id.clone(), context);
+        page.set_dialog_handler(self.dialog_handler.clone());
         page.navigate_blank();
         self.pages.push(page);
         self.current_loader_ids

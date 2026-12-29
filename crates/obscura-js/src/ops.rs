@@ -73,6 +73,19 @@ pub struct InterceptedResponse {
     pub body: Vec<u8>,
 }
 
+/// A page script's call to `alert()`, `confirm()` or `prompt()`.
+pub struct DialogRequest {
+    pub page_id: String,
+    pub url: String,
+    pub kind: String,
+    pub message: String,
+    pub default_prompt: String,
+}
+
+/// Blocks the calling page until its dialog is settled. `None` dismisses it,
+/// `Some` accepts it with the text entered (empty except for `prompt()`).
+pub type DialogHandler = Arc<dyn Fn(DialogRequest) -> Option<String> + Send + Sync>;
+
 pub struct InterceptedRequest {
     /// Set when a finished response is paused instead of a request.
     pub response: Option<InterceptedResponse>,
@@ -638,6 +651,8 @@ pub struct ObscuraState {
     /// the page can move its cursor instead of appending an entry.
     pub pending_history_traversal: Option<usize>,
     pub intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    /// Without a handler every dialog is dismissed at once.
+    pub dialog_handler: Option<DialogHandler>,
     pub intercept_enabled: bool,
     /// `Fetch.enable` URL patterns. Only matching fetch()/XHR requests are
     /// sent to the interception channel; empty means every request.
@@ -983,6 +998,7 @@ impl ObscuraState {
             session_history: SessionHistory::default(),
             pending_history_traversal: None,
             intercept_tx: None,
+            dialog_handler: None,
             intercept_enabled: false,
             intercept_url_patterns: Vec::new(),
             intercept_response_patterns: Vec::new(),
@@ -9012,6 +9028,20 @@ fn posted_task_owner(state: &OpState, frame_id: u32) -> Option<SharedState> {
     owner
 }
 
+#[op2]
+#[string]
+fn op_dialog(state: &OpState, #[string] kind: String, #[string] message: String, #[string] default_prompt: String) -> Option<String> {
+    let shared = state.borrow::<SharedState>().clone();
+    // The handler blocks, so the borrow must end first.
+    let (handler, request) = {
+        let gs = shared.borrow();
+        (gs.dialog_handler.clone()?, DialogRequest {
+            page_id: gs.intercept_page_id.clone(), url: gs.url.clone(), kind, message, default_prompt,
+        })
+    };
+    handler(request)
+}
+
 // Records a binding call from page JS. The CDP layer drains this queue
 // after every dispatch and emits one `Runtime.bindingCalled` event per
 // entry, that's how puppeteer's `page.exposeFunction` callbacks fire.
@@ -10309,6 +10339,7 @@ pub fn build_extension() -> Extension {
         op_posted_task(),
         op_posted_task_generation(),
         op_binding_called(),
+        op_dialog(),
         op_subtle_digest(),
         op_subtle_hmac(),
         op_subtle_aes_gcm(),

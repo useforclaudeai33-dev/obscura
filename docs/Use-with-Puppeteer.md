@@ -194,8 +194,9 @@ Reading cached image dimensions does not replay completion events.
 activated through native input can request confirmation, reported through
 `Page.javascriptDialogOpening` with type `beforeunload`. Use
 `Page.handleJavaScriptDialog` to accept or dismiss it. `Target.closeTarget`
-remains a force-close path. Other dialog types and child-frame unload hooks
-are not implemented by this change.
+remains a force-close path. Child-frame unload hooks are not implemented.
+`alert()`, `confirm()` and `prompt()` are reported only when
+`OBSCURA_DIALOG_TIMEOUT_MS` is set.
 
 ## Current limits
 

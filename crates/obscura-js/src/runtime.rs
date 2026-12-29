@@ -1832,6 +1832,10 @@ impl ObscuraJsRuntime {
         state.intercept_tx = Some(tx);
     }
 
+    pub fn set_dialog_handler(&self, handler: Option<crate::ops::DialogHandler>) {
+        self.state.borrow_mut().dialog_handler = handler;
+    }
+
     pub fn set_intercept_enabled(&self, enabled: bool) {
         let mut state = self.state.borrow_mut();
         state.intercept_enabled = enabled;

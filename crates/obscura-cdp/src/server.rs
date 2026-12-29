@@ -959,6 +959,8 @@ fn run_connection(
             let (io_done_tx, io_done_rx) = tokio::sync::oneshot::channel::<()>();
             let interrupt_routes = crate::dispatch::InterruptRoutes::default();
             let socket_routes = interrupt_routes.clone();
+            let dialogs = Arc::new(crate::dialogs::Dialogs::new(interrupt_routes.clone()));
+            let socket_dialogs = dialogs.clone();
             let connection_thread = std::thread::current().id();
             let io_context = default_context.clone();
             let io_thread = match std::thread::Builder::new()
@@ -985,7 +987,7 @@ fn run_connection(
                             }
                         };
                         tokio::select! {
-                            result = handle_connection_ws(stream, msg_tx, socket_routes, connection_thread,
+                            result = handle_connection_ws(stream, msg_tx, socket_routes, &socket_dialogs, connection_thread,
                                 crate::domains::browser::user_agent(&io_context)) => {
                                 if let Err(error) = result {
                                     error!("WebSocket connection error: {error}");
@@ -993,6 +995,7 @@ fn run_connection(
                             }
                             _ = io_stop_rx => {}
                         }
+                        socket_dialogs.disconnect();
                     });
                 })
             {
@@ -1026,6 +1029,7 @@ fn run_connection(
                 // starving fetch under a continuously ready page scheduler.
                 let processor = cdp_processor(
                     msg_rx, default_context, shutdown_notify, interrupt_routes,
+                    crate::dialogs::configured_timeout().map(|timeout| dialogs.handler(timeout)),
                 );
                 tokio::pin!(processor);
                 tokio::select! {
@@ -1403,9 +1407,11 @@ async fn cdp_processor(
     default_context: Arc<obscura_browser::BrowserContext>,
     shutdown_notify: Arc<Notify>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
+    dialog_handler: Option<obscura_js::ops::DialogHandler>,
 ) {
     let mut ctx = CdpContext::new_with_shared_context(default_context);
     ctx.interrupt_routes = interrupt_routes;
+    ctx.dialog_handler = dialog_handler;
     let (itx, irx) = mpsc::unbounded_channel::<obscura_js::ops::InterceptedRequest>();
     ctx.intercept_tx = Some(itx);
     let mut intercept_rx: Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>> = Some(irx);
@@ -2845,6 +2851,7 @@ fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
 fn fast_path_response(
     text: &str,
     routes: &crate::dispatch::InterruptRoutes,
+    dialogs: &crate::dialogs::Dialogs,
     owner: std::thread::ThreadId,
     user_agent: &str,
 ) -> Option<(String, bool)> {
@@ -2864,6 +2871,10 @@ fn fast_path_response(
             _ => crate::types::CdpResponse::error(req.id, -32601,
                 "Unknown Runtime method: terminateExecution".into(), req.session_id),
         };
+        return serde_json::to_string(&response).ok().map(|response| (response, false));
+    }
+
+    if let Some(response) = dialogs.handle(&req) {
         return serde_json::to_string(&response).ok().map(|response| (response, false));
     }
 
@@ -2902,6 +2913,7 @@ async fn handle_connection_ws(
     stream: TcpStream,
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
+    dialogs: &crate::dialogs::Dialogs,
     connection_thread: std::thread::ThreadId,
     user_agent: &str,
 ) -> anyhow::Result<()> {
@@ -2920,6 +2932,7 @@ async fn handle_connection_ws(
 
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
 
+    dialogs.connect(reply_tx.clone());
     let _ = msg_tx.send(ServerMessage::NewConnection {
         reply_tx: reply_tx.clone(),
     });
@@ -2955,7 +2968,7 @@ async fn handle_connection_ws(
         match msg {
             Message::Text(text) => {
                 let text = crate::util::replace_lone_surrogates(&text);
-                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread, user_agent) {
+                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, dialogs, connection_thread, user_agent) {
                     let _ = reply_tx.send(resp);
                     if close {
                         let _ = reply_tx.send(String::new());
@@ -3527,7 +3540,7 @@ mod tests {
                 "params": {"enabled": enabled},
                 "sessionId": "page-session",
             });
-            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
+            assert!(super::fast_path_response(&request.to_string(), &Default::default(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
                 "lifecycle subscriptions must not be acknowledged without updating state");
         }
     }
@@ -3536,7 +3549,7 @@ mod tests {
     fn network_subscription_commands_reach_the_stateful_dispatcher() {
         for method in ["Network.enable", "Network.disable"] {
             let request = json!({"id": 1, "method": method, "sessionId": "page-session"});
-            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
+            assert!(super::fast_path_response(&request.to_string(), &Default::default(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
                 "{method} must not be acknowledged without updating state");
         }
     }

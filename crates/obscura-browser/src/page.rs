@@ -343,6 +343,7 @@ pub struct Page {
     pub intercept_response_patterns: Vec<String>,
     pub blocked_url_patterns: Vec<String>,
     intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<obscura_js::ops::InterceptedRequest>>,
+    dialog_handler: Option<obscura_js::ops::DialogHandler>,
     // Scripts to execute in the page's JS context BEFORE any of the page's
     // own scripts run — the CDP `Page.addScriptToEvaluateOnNewDocument`
     // contract. Includes `Runtime.addBinding` shims so puppeteer's
@@ -1519,6 +1520,7 @@ impl Page {
             intercept_response_patterns: Vec::new(),
             blocked_url_patterns: Vec::new(),
             intercept_tx: None,
+            dialog_handler: None,
             preload_scripts: Vec::new(),
             runtime_events_enabled: std::cell::Cell::new(false),
             network_events_enabled: std::cell::Cell::new(false),
@@ -2553,6 +2555,7 @@ impl Page {
         if let Some(tx) = &self.intercept_tx {
             rt.set_intercept_tx(tx.clone());
         }
+        rt.set_dialog_handler(self.dialog_handler.clone());
         // Re-apply intercept_enabled: enable_interception()/enable_intercept()
         // called before the first navigation sets this on the Page while the
         // runtime does not exist yet, so the new runtime would otherwise start
@@ -6383,6 +6386,12 @@ impl Page {
             messages.extend(js.take_pending_console_messages());
         }
         messages
+    }
+
+    /// Who answers this page's `alert()`, `confirm()` and `prompt()`.
+    pub fn set_dialog_handler(&mut self, handler: Option<obscura_js::ops::DialogHandler>) {
+        if let Some(js) = &self.js { js.set_dialog_handler(handler.clone()); }
+        self.dialog_handler = handler;
     }
 
     pub fn set_runtime_events_enabled(&self, enabled: bool) {

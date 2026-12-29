@@ -20008,9 +20008,12 @@ for (const [name, offset] of [
 globalThis.focus = function() {}; _markNative(globalThis.focus);
 globalThis.blur = function() {}; _markNative(globalThis.blur);
 globalThis.print = function() {}; _markNative(globalThis.print);
-globalThis.alert = function() {}; _markNative(globalThis.alert);
-globalThis.confirm = function() { return false; }; _markNative(globalThis.confirm);
-globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
+// Dismissed at once unless the host registered a handler that asks somebody.
+const _dialog = (kind, args, fallback) => __obscuraCore.ops.op_dialog(kind,
+  args.length ? String(args[0]) : "", args.length > 1 && args[1] !== undefined ? String(args[1]) : fallback);
+globalThis.alert = function() { _dialog("alert", arguments, ""); }; _markNative(globalThis.alert);
+globalThis.confirm = function() { return _dialog("confirm", [...arguments].slice(0, 1), "") !== null; }; _markNative(globalThis.confirm);
+globalThis.prompt = function() { return _dialog("prompt", arguments, ""); }; _markNative(globalThis.prompt);
 globalThis.open = function() { return null; }; _markNative(globalThis.open);
 globalThis.close = function() {}; _markNative(globalThis.close);
 globalThis.stop = function() {}; _markNative(globalThis.stop);

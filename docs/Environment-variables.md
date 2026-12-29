@@ -76,6 +76,14 @@ How often `obscura serve` writes an open CDP connection's changed cookies and `l
 OBSCURA_STORAGE_AUTOSAVE_MS=1000 obscura serve --storage-dir ./profile
 ```
 
+### `OBSCURA_DIALOG_TIMEOUT_MS`
+
+Lets a CDP client answer `alert()`, `confirm()` and `prompt()` through `Page.javascriptDialogOpening` and `Page.handleJavaScriptDialog`, and sets how long one waits before it is dismissed. Unset or `0` dismisses them at once, without an event. While a dialog waits, every page of that connection is paused, and the time counts toward `OBSCURA_SCRIPT_DEADLINE_MS`, so keep it below that.
+
+```bash
+OBSCURA_DIALOG_TIMEOUT_MS=5000 obscura serve
+```
+
 ### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
 
 How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.

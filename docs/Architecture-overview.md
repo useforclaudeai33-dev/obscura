@@ -186,8 +186,11 @@ BrowserContext copies continue to share their profile stores.
 
 The noninteractive dialog defaults dismiss `confirm()` (`false`), cancel
 `prompt()` (`null`), and let `alert()` return without blocking. These functions
-do not emit client-controlled CDP dialogs. `Page.handleJavaScriptDialog`
-continues to resolve the separate beforeunload confirmation from `Page.close`.
+do not emit client-controlled CDP dialogs unless `OBSCURA_DIALOG_TIMEOUT_MS`
+is set. The calling page then blocks its connection thread until the client
+answers, so the question and `Page.handleJavaScriptDialog` travel on the socket
+I/O thread; silence and disconnection dismiss. `Page.handleJavaScriptDialog`
+also resolves the separate beforeunload confirmation from `Page.close`.
 
 `HTMLTableElement.rows` is a live, read-only HTMLCollection. Native traversal
 orders header rows first, body/direct rows next, and footer rows last, excluding
