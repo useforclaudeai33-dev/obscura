@@ -42,10 +42,10 @@ jobs:
           CARGO_TERM_COLOR: never
         shell: bash
         run: |
-          bash scripts/ci/annotated_nextest.sh --lib --test dynamic_script_headers --test network_payload_events --test storage_autosave --test runtime_console_events \
+          bash scripts/ci/annotated_nextest.sh --lib --test dynamic_script_headers --test integration \
             --no-default-features --features obscura-cdp/stealth,obscura-js/stealth,obscura-net/stealth \
             -p obscura-dom -p obscura-js -p obscura-net -p obscura-cdp -p obscura-browser \
-            -E 'binary(/^(dynamic_script_headers|network_payload_events|storage_autosave|runtime_console_events)$/) | test(intercept) | test(websocket) | test(/stealth_|header_order|request_headers|identity_overrides|dom_storage|webgl_|element_measured|page_hide|lone_surrogates|window_named|window_members|payment_request|intl_locale|web_audio|link_href|late_runtime_internal|page_stacks|stylesheet|insert_?rule|cssom|input_|dynamic_scripts?_|classic_script/) | test(/detached|discarded|reattached|removed_nodes|markup_script|no_op_methods/)'
+            -E 'binary(dynamic_script_headers) | test(/^(network_payload_events|storage_autosave|runtime_console_events)::/) | test(intercept) | test(websocket) | test(/stealth_|header_order|request_headers|identity_overrides|dom_storage|webgl_|element_measured|page_hide|lone_surrogates|window_named|window_members|payment_request|intl_locale|web_audio|link_href|late_runtime_internal|page_stacks|stylesheet|insert_?rule|cssom|input_|dynamic_scripts?_|classic_script/) | test(/detached|discarded|reattached|removed_nodes|markup_script|no_op_methods/)'
 
   # The same commands upstream CI uses for the no-render configuration.
   regression:
@@ -69,7 +69,7 @@ jobs:
           tool: nextest
           fallback: none
       - name: Build no-render release
-        run: cargo build --release -p obscura-cli --bins --no-default-features
+        run: bash scripts/ci/annotated_build.sh build --release -p obscura-cli --bins --no-default-features
       - name: Test no-render configuration
         run: |
           bash scripts/ci/annotated_nextest.sh --release --workspace \
@@ -91,7 +91,8 @@ jobs:
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
       # --stealth stays opt-in at run time.
       - name: Build no-render release binary with the stealth transport
-        run: cargo build --profile release-dist --target x86_64-pc-windows-msvc -p obscura-cli --bins --no-default-features --features stealth
+        shell: bash
+        run: bash scripts/ci/annotated_build.sh build --profile release-dist --target x86_64-pc-windows-msvc -p obscura-cli --bins --no-default-features --features stealth
       - name: Package
         shell: pwsh
         run: |

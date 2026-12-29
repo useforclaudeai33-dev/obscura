@@ -1752,7 +1752,7 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().network_events_enabled = enabled;
     }
 
-    pub fn get_network_request_body(&self, request_id: &str) -> Option<Arc<[u8]>> {
+    pub fn get_network_request_body(&self, request_id: &str) -> Option<std::sync::Arc<[u8]>> {
         self.state.borrow().network_request_bodies.get(request_id)
     }
 

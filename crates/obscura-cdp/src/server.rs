@@ -1074,7 +1074,7 @@ fn run_connection(
 /// milliseconds; `0` saves only when the connection ends.
 fn autosave_interval() -> Option<std::time::Duration> {
     let millis = std::env::var("OBSCURA_STORAGE_AUTOSAVE_MS").ok()
-        .and_then(|value| value.trim().parse().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(5_000);
     (millis > 0).then(|| std::time::Duration::from_millis(millis))
 }
