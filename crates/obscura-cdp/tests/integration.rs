@@ -32,6 +32,7 @@ integration_tests!(
     cdp_click_submit_parity,
     cdp_ws_origin_policy,
     child_frame_tree,
+    client_dialogs,
     concurrent_connections_heavy_page,
     concurrent_navigations,
     concurrent_navigations_with_fetch,
