@@ -38,6 +38,9 @@ jobs:
       # The shipped configuration: no renderer, with the stealth transport.
       - name: Focused regressions
         env:
+          # Debug frames on Windows overflow the 2 MiB default of a test thread;
+          # connections of the real server run on 512 MiB.
+          RUST_MIN_STACK: "16777216"
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_TERM_COLOR: never
         shell: bash
@@ -70,18 +73,21 @@ jobs:
           CARGO_TERM_COLOR: never
         shell: bash
         run: |
+          set +e
           args=(test --test integration --no-default-features --features obscura-cdp/stealth,obscura-js/stealth,obscura-net/stealth
             -p obscura-js -p obscura-net -p obscura-cdp)
           cargo "${args[@]}" --no-run 2>&1 | tail -3
-          exe="$(ls target/debug/deps/integration-*.exe | head -1)"
-          bad=0; last=
-          for i in $(seq 150); do
-            out="$(timeout 60 "$exe" --exact child_frame_tree::cross_origin_iframe_owner_metadata_does_not_revive_detached_contexts 2>&1)"
-            code=$?
-            if [ "$code" != 0 ]; then bad=$((bad+1)); last="exit $code: $(tail -c 2500 <<<"$out")"; fi
+          for stack in 2097152 16777216; do
+            bad=0; last=
+            for i in $(seq 10); do
+              out="$(RUST_MIN_STACK=$stack cargo "${args[@]}" -- --exact child_frame_tree::cross_origin_iframe_owner_metadata_does_not_revive_detached_contexts 2>&1)"
+              code=$?
+              if [ "$code" != 0 ]; then bad=$((bad+1)); last="exit $code: $(tail -c 1500 <<<"$out")"; fi
+              if ! grep -q "1 passed" <<<"$out" && [ "$code" = 0 ]; then last="test did not run"; fi
+            done
+            last="${last//'%'/'%25'}"; last="${last//$'\r'/}"
+            echo "::notice title=${{ matrix.ref }} stack $stack::$bad of 10 failed. ${last//$'\n'/'%0A'}"
           done
-          last="${last//'%'/'%25'}"; last="${last//$'\r'/}"
-          echo "::notice title=${{ matrix.ref }}::$bad of 150 failed. ${last//$'\n'/'%0A'}"
 
   # The same commands upstream CI uses for the no-render configuration.
   regression:
