@@ -1500,7 +1500,8 @@ mod tests {
     /// nextest gives each test its own process, which the variable needs.
     #[tokio::test]
     async fn stealth_disk_cache_is_shared_revalidated_and_bypassed_on_request() {
-        use std::sync::atomic::Ordering::SeqCst;
+        use crate::{ResourceRequest, ResourceType};
+        use std::{collections::HashMap, sync::atomic::Ordering::SeqCst};
         const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00, 0xfe];
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("OBSCURA_HTTP_CACHE_DIR", dir.path());
