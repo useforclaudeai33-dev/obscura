@@ -84,6 +84,18 @@ Lets a CDP client answer `alert()`, `confirm()` and `prompt()` through `Page.jav
 OBSCURA_DIALOG_TIMEOUT_MS=5000 obscura serve
 ```
 
+### `OBSCURA_HTTP_CACHE_DIR`
+
+Keeps same-origin subresources (images, scripts, styles, `fetch()` GETs) in this directory and reuses them across restarts, following HTTP caching rules: a fresh copy needs no request, a stale one is revalidated with its `ETag` or `Last-Modified`. Unset, nothing is written to disk. Requires a build with the `stealth` feature and `--stealth`.
+
+Several processes may use one directory, even with different cookies. For that reason only responses that a shared cache may keep are stored: they need an explicit `max-age` or `s-maxage`, and must not be `private`, set a cookie, or vary on anything but `Accept-Encoding`. Requests made with `cache: "no-store"`, `"reload"` or `"no-cache"` always reach the server.
+
+`OBSCURA_HTTP_CACHE_MAX_MB` limits the size, 1024 by default. The oldest entries are deleted at startup.
+
+```bash
+OBSCURA_HTTP_CACHE_DIR=./http-cache obscura serve --stealth
+```
+
 ### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
 
 How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.

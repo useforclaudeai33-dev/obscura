@@ -2,6 +2,9 @@ pub mod client;
 mod document_progress;
 pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
 pub mod cookies;
+// Only the stealth transport reads it; its tests run in every build.
+#[cfg(any(test, feature = "stealth"))]
+pub mod disk_cache;
 pub mod encoding;
 pub mod identity_overrides;
 pub mod interceptor;

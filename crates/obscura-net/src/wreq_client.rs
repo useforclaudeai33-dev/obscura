@@ -15,6 +15,8 @@ use tokio::sync::RwLock;
 use url::Url;
 
 #[cfg(feature = "stealth")]
+use crate::disk_cache::{CachedResponse, DiskCache};
+#[cfg(feature = "stealth")]
 use crate::stealth_platform::StealthPlatform;
 
 pub const STEALTH_USER_AGENT: &str = StealthPlatform::Windows.user_agent();
@@ -128,7 +130,9 @@ fn chrome_header_order<'a>(
     ];
     const LAST: &[&str] = &[
         "Accept", "Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-User",
-        "Sec-Fetch-Dest", "Referer", "Accept-Encoding", "Accept-Language", "Cookie", "priority",
+        "Sec-Fetch-Dest", "Referer", "Accept-Encoding", "Accept-Language", "Cookie",
+        // Where Chrome's HTTP cache adds its validators.
+        "If-None-Match", "If-Modified-Since", "priority",
     ];
     // A module script's Origin leads the request-specific headers.
     let origin: &[&str] = if script { &["Origin"] } else { &[] };
@@ -276,6 +280,55 @@ async fn send_get_with_connection_reset_retry(
         }
         result => result,
     }
+}
+
+/// File access runs off the page's thread; a page may ask for thousands of files.
+#[cfg(feature = "stealth")]
+async fn load_cached(disk: Option<&Arc<DiskCache>>, url: &Url, limit: usize) -> Option<CachedResponse> {
+    let (disk, url) = (disk?.clone(), url.clone());
+    tokio::task::spawn_blocking(move || disk.load(&url)).await.ok().flatten()
+        .filter(|cached| cached.body.len() <= limit)
+}
+
+#[cfg(feature = "stealth")]
+fn store_cached(disk: Arc<DiskCache>, url: &Url, headers: &HashMap<String, String>, body: &[u8]) {
+    let (url, headers, body) = (url.clone(), headers.clone(), body.to_vec());
+    drop(tokio::task::spawn_blocking(move || disk.store(&url, &headers, &body)));
+}
+
+/// A `304`: the stored body, under headers updated from the server's answer.
+#[cfg(feature = "stealth")]
+async fn refresh_cached(
+    disk: &Arc<DiskCache>, url: &Url, stale: CachedResponse, not_modified: HashMap<String, String>,
+) -> (HashMap<String, String>, Vec<u8>) {
+    let (disk, url) = (disk.clone(), url.clone());
+    let fallback = stale.headers.clone();
+    tokio::task::spawn_blocking(move || (disk.revalidated(&url, &stale, &not_modified), stale.body))
+        .await
+        .unwrap_or((fallback, Vec::new()))
+}
+
+/// A cache hit is still a request the page made: observers see it like any other.
+#[cfg(feature = "stealth")]
+#[allow(clippy::too_many_arguments)]
+async fn finish_cached(
+    document_request: crate::DocumentRequest,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+    url: Url,
+    redirected_from: Vec<Url>,
+    method: &str,
+    referer: Option<&str>,
+    callbacks: Option<&CallbackRegistry>,
+    request_info: &RequestInfo,
+) -> Response {
+    let response = Response { url, status: 200, headers, body, redirected_from };
+    let mut captured = document_request.response(response, method, referer.unwrap_or(""));
+    captured.complete();
+    if let Some(callbacks) = callbacks {
+        callbacks.fire_response(request_info, captured.get()).await;
+    }
+    captured.finish()
 }
 
 #[cfg(feature = "stealth")]
@@ -642,6 +695,29 @@ impl StealthHttpClient {
                 request_callback_fired = true;
             }
 
+            let disk = crate::disk_cache::configured().filter(|_| {
+                request.resource_type != ResourceType::Document
+                    && crate::disk_cache::request_is_cacheable(
+                        method.as_str(),
+                        &current_url,
+                        Some(request_fetch_site(&request, &current_url, redirect_tainted)),
+                        Some(request.mode.header_value()),
+                        &request_info.headers,
+                    )
+            });
+            let mut cached = load_cached(disk.as_ref(), &current_url, request.max_response_bytes).await;
+            if let Some(hit) = cached.take_if(|hit| hit.fresh) {
+                return Ok(finish_cached(
+                    document_request, hit.headers, hit.body, current_url, redirects,
+                    method.as_str(), referer.as_deref(), callbacks, &request_info,
+                ).await);
+            }
+            if let Some(stale) = &cached {
+                for (name, value) in stale.validators() {
+                    req = req.header(name, value);
+                }
+            }
+
             let in_flight = InFlightGuard::new(&self.in_flight);
             let resp = if method == wreq::Method::GET {
                 send_get_with_connection_reset_retry(req, &current_url).await
@@ -674,6 +750,17 @@ impl StealthHttpClient {
                     k.as_str().to_lowercase(),
                     v.to_str().unwrap_or("").to_string(),
                 );
+            }
+
+            if status == wreq::StatusCode::NOT_MODIFIED {
+                if let (Some(disk), Some(stale)) = (&disk, cached) {
+                    drop(in_flight);
+                    let (headers, body) = refresh_cached(disk, &current_url, stale, response_headers).await;
+                    return Ok(finish_cached(
+                        document_request, headers, body, current_url, redirects,
+                        method.as_str(), referer.as_deref(), callbacks, &request_info,
+                    ).await);
+                }
             }
 
             if status.is_redirection() {
@@ -727,6 +814,10 @@ impl StealthHttpClient {
             }
             captured.complete();
             drop(in_flight);
+            if let (Some(disk), 200) = (disk, captured.get().status) {
+                let response = captured.get();
+                store_cached(disk, &response.url, &response.headers, &response.body);
+            }
             if let Some(callbacks) = callbacks {
                 callbacks.fire_response(&request_info, captured.get()).await;
             }
@@ -799,6 +890,25 @@ impl StealthHttpClient {
             });
         }
 
+        let given = |name: &str| headers.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
+        let disk = match crate::disk_cache::configured() {
+            Some(disk) => {
+                let shared = self.extra_headers.read().await;
+                crate::disk_cache::request_is_cacheable(
+                    method, url, given("sec-fetch-site"), given("sec-fetch-mode"),
+                    headers.iter().chain(shared.iter()),
+                ).then_some(disk)
+            }
+            None => None,
+        };
+        let mut cached = load_cached(disk.as_ref(), url, max_body_bytes).await;
+        if let Some(hit) = cached.take_if(|hit| hit.fresh) {
+            return Ok(StealthResponseHeaders {
+                status: 200, headers: hit.headers, body: Box::pin(async move { Ok(hit.body) }),
+            });
+        }
+
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
@@ -850,6 +960,11 @@ impl StealthHttpClient {
         for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             req = req.header(k.as_str(), v.as_str());
         }
+        if let Some(stale) = &cached {
+            for (name, value) in stale.validators() {
+                req = req.header(name, value);
+            }
+        }
         if !body.is_empty() {
             req = req.body(body.to_vec());
         }
@@ -872,13 +987,26 @@ impl StealthHttpClient {
             .iter()
             .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
             .collect();
+        if status == wreq::StatusCode::NOT_MODIFIED {
+            if let (Some(disk), Some(stale)) = (&disk, cached) {
+                let (headers, body) = refresh_cached(disk, url, stale, response_headers).await;
+                return Ok(StealthResponseHeaders {
+                    status: 200, headers, body: Box::pin(async move { Ok(body) }),
+                });
+            }
+        }
         let body_url = url.clone();
+        let keep = disk.filter(|_| status == wreq::StatusCode::OK).map(|disk| (disk, response_headers.clone()));
         Ok(StealthResponseHeaders {
             status: status.as_u16(),
             headers: response_headers,
             body: Box::pin(async move {
                 let _in_flight = in_flight;
-                read_wreq_body_limited(resp, &body_url, max_body_bytes).await
+                let body = read_wreq_body_limited(resp, &body_url, max_body_bytes).await?;
+                if let Some((disk, headers)) = keep {
+                    store_cached(disk, &body_url, &headers, &body);
+                }
+                Ok(body)
             }),
         })
     }
@@ -1337,6 +1465,83 @@ mod tests {
 
         assert!(matches!(error, ObscuraNetError::Network(_)));
         assert_eq!(server.join().unwrap(), 1);
+    }
+
+    /// Serves `body` with an ETag, answers a matching validator with 304, and
+    /// counts `(200, 304)` replies.
+    async fn cacheable_fixture(cache_control: &'static str, body: &'static [u8]) -> (u16, Arc<[std::sync::atomic::AtomicUsize; 2]>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counts: Arc<[std::sync::atomic::AtomicUsize; 2]> = Arc::default();
+        let seen = counts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let read = stream.read(&mut buf).await.unwrap();
+                    if read == 0 { break; }
+                    request.extend_from_slice(&buf[..read]);
+                }
+                let known = String::from_utf8_lossy(&request).to_ascii_lowercase().contains("if-none-match: \"v1\"");
+                seen[usize::from(known)].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, length) = if known { ("304 Not Modified", 0) } else { ("200 OK", body.len()) };
+                let head = format!("HTTP/1.1 {status}\r\ncache-control: {cache_control}\r\netag: \"v1\"\r\ncontent-type: image/png\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                if !known { let _ = stream.write_all(body).await; }
+                let _ = stream.shutdown().await;
+            }
+        });
+        (port, counts)
+    }
+
+    /// Every client below has its own cookie jar, as separate profiles do.
+    /// nextest gives each test its own process, which the variable needs.
+    #[tokio::test]
+    async fn stealth_disk_cache_is_shared_revalidated_and_bypassed_on_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00, 0xfe];
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OBSCURA_HTTP_CACHE_DIR", dir.path());
+        let client = || StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let same_origin = |extra: &[(&str, &str)]| -> HashMap<String, String> {
+            [("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors")].iter().chain(extra)
+                .map(|(name, value)| (name.to_string(), value.to_string())).collect()
+        };
+        let settled = |url: Url| async move {
+            // The write happens off-thread after the body is handed out.
+            let disk = crate::disk_cache::configured().unwrap();
+            for _ in 0..500 {
+                if disk.load(&url).is_some() { return; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the response was never stored");
+        };
+
+        let (port, counts) = cacheable_fixture("max-age=3600", PNG).await;
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/a.png")).unwrap();
+        let get = |headers: HashMap<String, String>| {
+            let (client, url) = (client(), url.clone());
+            async move { client.send_single("GET", &url, &headers, b"", true, true).await.unwrap() }
+        };
+        assert_eq!(get(same_origin(&[])).await.body, PNG);
+        settled(url.clone()).await;
+        assert_eq!(get(same_origin(&[])).await.body, PNG);
+        assert_eq!(counts[0].load(SeqCst), 1, "a fresh copy needs no request");
+        let image = ResourceRequest::subresource(ResourceType::Image, &url);
+        assert_eq!(client().fetch_resource_with_callbacks(&url, image, None).await.unwrap().body, PNG);
+        assert_eq!(counts[0].load(SeqCst), 1, "an element and fetch() share the entry");
+        get(same_origin(&[("cache-control", "no-cache")])).await;
+        assert_eq!(counts[0].load(SeqCst), 2, "a page asking for a new copy gets one");
+
+        let (port, counts) = cacheable_fixture("max-age=0", PNG).await;
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/b.png")).unwrap();
+        client().send_single("GET", &url, &same_origin(&[]), b"", true, true).await.unwrap();
+        settled(url.clone()).await;
+        let again = client().send_single("GET", &url, &same_origin(&[]), b"", true, true).await.unwrap();
+        assert_eq!((again.status, again.body.as_slice()), (200, PNG), "the page never sees the 304");
+        assert_eq!((counts[0].load(SeqCst), counts[1].load(SeqCst)), (1, 1));
     }
 
     // See `navigation_accepts_a_folded_response_header` in client.rs: the

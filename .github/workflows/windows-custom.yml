@@ -46,7 +46,7 @@ jobs:
           bash scripts/ci/annotated_nextest.sh --release --lib --test dynamic_script_headers --test integration \
             --no-default-features --features obscura-cdp/stealth,obscura-js/stealth,obscura-net/stealth \
             -p obscura-dom -p obscura-js -p obscura-net -p obscura-cdp -p obscura-browser \
-            -E 'binary(dynamic_script_headers) | test(/^(client_dialogs|dialogs|network_payload_events|storage_autosave|runtime_console_events)::/) | test(intercept) | test(websocket) | test(/stealth_|header_order|request_headers|identity_overrides|dom_storage|webgl_|element_measured|page_hide|lone_surrogates|window_named|window_members|payment_request|intl_locale|web_audio|link_href|late_runtime_internal|page_stacks|stylesheet|insert_?rule|cssom|input_|dynamic_scripts?_|classic_script/) | test(/detached|discarded|reattached|removed_nodes|markup_script|no_op_methods/)'
+            -E 'binary(dynamic_script_headers) | test(/^(client_dialogs|dialogs|network_payload_events|storage_autosave|runtime_console_events)::/) | test(intercept) | test(websocket) | test(/stealth_|disk_cache|header_order|request_headers|identity_overrides|dom_storage|webgl_|element_measured|page_hide|lone_surrogates|window_named|window_members|payment_request|intl_locale|web_audio|link_href|late_runtime_internal|page_stacks|stylesheet|insert_?rule|cssom|input_|dynamic_scripts?_|classic_script/) | test(/detached|discarded|reattached|removed_nodes|markup_script|no_op_methods/)'
 
   # The same commands upstream CI uses for the no-render configuration.
   regression:
