@@ -18609,21 +18609,68 @@ class _Canvas2D {
       && requestedWidth * requestedHeight <= _MAX_CANVAS_PIXELS;
     this._w = valid ? requestedWidth : 0;
     this._h = valid ? requestedHeight : 0;
-    this._buf = new Uint8ClampedArray(this._w * this._h * 4);
+    this._pixels = null;
+    this._pending = [];
     this._resetDrawingState();
     const register = __obscuraCore.ops.op_canvas_register_surface;
     if (typeof register === 'function') {
+      this._materialize();
       // op2 accepts Uint8Array, while Canvas exposes Uint8ClampedArray. This
       // second view shares the exact backing store; no pixel copy is made.
       const bytes = new Uint8Array(
-        this._buf.buffer,
-        this._buf.byteOffset,
-        this._buf.byteLength,
+        this._pixels.buffer,
+        this._pixels.byteOffset,
+        this._pixels.byteLength,
       );
       if (!register(this.canvas._nid, this._w, this._h, bytes, _realmFrameId)) {
         throw new RangeError('Canvas backing store allocation failed');
       }
     }
+  }
+  // Nothing shows a canvas in a build without a renderer, and most are never
+  // read back. Their drawing is kept as a list of calls and carried out when a
+  // script asks for pixels. `_pending` is null once the pixels exist.
+  _defer(paint, args) {
+    const pending = this._pending;
+    if (!pending) return false;
+    // A list that outgrows the pixels it stands for saves nothing.
+    if (pending.length >= Math.max(16, (this._w * this._h) >>> 7)) {
+      this._materialize();
+      return false;
+    }
+    pending[pending.length] = {paint, args, state: this._paintState(true)};
+    return true;
+  }
+  /** What a drawing call depends on. A copy is safe from later changes. */
+  _paintState(copy) {
+    const style = (value) => copy && value && typeof value === 'object' && Array.isArray(value._stops)
+      ? {...value, _stops: value._stops.slice()} : value;
+    return {
+      fillStyle: style(this.fillStyle), strokeStyle: style(this.strokeStyle),
+      lineWidth: this.lineWidth, font: this.font, globalAlpha: this.globalAlpha,
+      globalCompositeOperation: this.globalCompositeOperation,
+      _path: copy ? this._path.slice() : this._path, _clip: this._clip,
+    };
+  }
+  _materialize() {
+    if (this._pixels) return this._pixels;
+    const pending = this._pending;
+    this._pixels = new Uint8ClampedArray(this._w * this._h * 4);
+    this._pending = null;
+    if (pending.length) {
+      const current = this._paintState(false);
+      try {
+        for (let i = 0; i < pending.length; i++) {
+          Object.assign(this, pending[i].state);
+          _canvasApply(_canvasPaint[pending[i].paint], this, pending[i].args);
+        }
+      } finally { Object.assign(this, current); }
+    }
+    return this._pixels;
+  }
+  get _buf() { return this._materialize(); }
+  _coversCanvas(x, y, w, h) {
+    return !this._clip && x <= 0 && y <= 0 && x + w >= this._w && y + h >= this._h;
   }
   _markPaintDamage() {
     if (this._damageQueued) return;
@@ -18672,7 +18719,7 @@ class _Canvas2D {
         if (i === spans.length || x < spans[i]) return;
       }
     }
-    _canvasBlendPixel(this._buf, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
+    _canvasBlendPixel(this._pixels, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
       this.globalCompositeOperation === 'multiply');
   }
   _clipSpans(clip, y) {
@@ -18708,9 +18755,15 @@ class _Canvas2D {
     }
   }
   fillRect(x, y, w, h) {
-    const paint = this.fillStyle;
-    const style = this._resolvePaint(paint);
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
+    const paint = this.fillStyle;
+    if (this._pending) {
+      // An opaque fill hides everything drawn before it.
+      if (typeof paint === 'string' && this.globalAlpha === 1 && this.globalCompositeOperation !== 'multiply'
+          && this._coversCanvas(x, y, w, h) && this._parseColor(paint)[3] === 255) this._pending.length = 0;
+      if (this._defer('fillRect', [x, y, w, h])) return;
+    }
+    const style = this._resolvePaint(paint);
     const solid = typeof paint === 'string' ? style.at(0, 0) : null;
     const globalAlpha = this.globalAlpha;
     const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
@@ -18719,20 +18772,24 @@ class _Canvas2D {
       let idx = (py * this._w + start) * 4;
       for (let px = start; px < end; px++, idx+=4) {
         const c = solid || style.at(px, py);
-        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
+        _canvasBlendPixel(this._pixels, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
       }
     });
     this._markPaintDamage();
   }
   clearRect(x, y, w, h) {
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
+    if (this._pending && this._coversCanvas(x, y, w, h)) { this._pending.length = 0; return; }
+    if (this._defer('clearRect', [x, y, w, h])) return;
     this._paintRows(x, y, x+w, y+h, (py, start, end) => {
       const offset = py * this._w;
-      this._buf.fill(0, (offset + start) * 4, (offset + end) * 4);
+      this._pixels.fill(0, (offset + start) * 4, (offset + end) * 4);
     });
     this._markPaintDamage();
   }
   strokeRect(x, y, w, h) {
+    x = +x; y = +y; w = +w; h = +h;
+    if (this._defer('strokeRect', [x, y, w, h])) return;
     const style = this._resolvePaint(this.strokeStyle);
     const put = (px, py) => {
       const c = style.at(px, py);
@@ -18748,10 +18805,12 @@ class _Canvas2D {
     this._markPaintDamage();
   }
   fillText(text, x, y) {
+    const str = String(text);
+    x = +x; y = +y;
+    if (this._defer('fillText', [str, x, y])) return;
     const [r,g,b,a] = this._parseColor(this.fillStyle);
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
-    const str = String(text);
     let cx = Math.round(x);
     for (let i = 0; i < str.length; i++) {
       const code = str.charCodeAt(i);
@@ -18781,17 +18840,17 @@ class _Canvas2D {
   }
   getImageData(x, y, w, h) {
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
-    const data = new Uint8ClampedArray(w * h * 4);
+    const data = new Uint8ClampedArray(w * h * 4), pixels = this._materialize();
     for (let py = 0; py < h; py++) {
       for (let px = 0; px < w; px++) {
         const srcX = x + px, srcY = y + py;
         const dstIdx = (py * w + px) * 4;
         if (srcX >= 0 && srcX < this._w && srcY >= 0 && srcY < this._h) {
           const srcIdx = (srcY * this._w + srcX) * 4;
-          data[dstIdx] = this._buf[srcIdx];
-          data[dstIdx+1] = this._buf[srcIdx+1];
-          data[dstIdx+2] = this._buf[srcIdx+2];
-          data[dstIdx+3] = this._buf[srcIdx+3];
+          data[dstIdx] = pixels[srcIdx];
+          data[dstIdx+1] = pixels[srcIdx+1];
+          data[dstIdx+2] = pixels[srcIdx+2];
+          data[dstIdx+3] = pixels[srcIdx+3];
         }
       }
     }
@@ -18799,17 +18858,17 @@ class _Canvas2D {
   }
   putImageData(imageData, dx, dy) {
     dx=Math.round(dx); dy=Math.round(dy);
-    const {data, width: w, height: h} = imageData;
+    const {data, width: w, height: h} = imageData, pixels = this._materialize();
     for (let py = 0; py < h; py++) {
       for (let px = 0; px < w; px++) {
         const srcIdx = (py * w + px) * 4;
         const x = dx + px, y = dy + py;
         if (x >= 0 && x < this._w && y >= 0 && y < this._h) {
           const dstIdx = (y * this._w + x) * 4;
-          this._buf[dstIdx] = data[srcIdx];
-          this._buf[dstIdx+1] = data[srcIdx+1];
-          this._buf[dstIdx+2] = data[srcIdx+2];
-          this._buf[dstIdx+3] = data[srcIdx+3];
+          pixels[dstIdx] = data[srcIdx];
+          pixels[dstIdx+1] = data[srcIdx+1];
+          pixels[dstIdx+2] = data[srcIdx+2];
+          pixels[dstIdx+3] = data[srcIdx+3];
         }
       }
     }
@@ -18817,8 +18876,9 @@ class _Canvas2D {
   }
   createImageData(w, h) { return { data: new Uint8ClampedArray(w*h*4), width: w, height: h }; }
   drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
-    if (img && img._ctx && img._ctx._buf) {
-      const src = img._ctx;
+    const src = img && img._ctx, from = src && src._buf;
+    if (from) {
+      this._materialize();
       dx = dx ?? sx; dy = dy ?? sy; dw = dw ?? (sw ?? src._w); dh = dh ?? (sh ?? src._h);
       for (let py = 0; py < dh; py++) {
         for (let px = 0; px < dw; px++) {
@@ -18826,7 +18886,7 @@ class _Canvas2D {
           const srcY = Math.floor((sy||0) + py * (sh||src._h) / dh);
           if (srcX >= 0 && srcX < src._w && srcY >= 0 && srcY < src._h) {
             const srcIdx = (srcY * src._w + srcX) * 4;
-            this._setPixel(dx+px, dy+py, src._buf[srcIdx], src._buf[srcIdx+1], src._buf[srcIdx+2], src._buf[srcIdx+3]);
+            this._setPixel(dx+px, dy+py, from[srcIdx], from[srcIdx+1], from[srcIdx+2], from[srcIdx+3]);
           }
         }
       }
@@ -18868,9 +18928,10 @@ class _Canvas2D {
       const y = _canvasPixelEdge(Math.min(rect.y, rect.bottom));
       const right = _canvasPixelEdge(Math.max(rect.x, rect.right));
       const bottom = _canvasPixelEdge(Math.max(rect.y, rect.bottom));
-      this.fillRect(x, y, right - x, bottom - y);
+      _canvasApply(_canvasPaint.fillRect, this, [x, y, right - x, bottom - y]);
       return;
     }
+    if (this._defer('fill', [rule])) return;
     const shape = _canvasPathGeometry(this._path);
     shape.evenOdd = rule === 'evenodd';
     const style = this._resolvePaint(this.fillStyle);
@@ -18880,7 +18941,7 @@ class _Canvas2D {
       let idx = (py * this._w + left) * 4;
       for (let px = left; px < right; px++, idx += 4) {
         const c = style.at(px, py);
-        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], (c[3] / 255) * alpha, multiply);
+        _canvasBlendPixel(this._pixels, idx, c[0], c[1], c[2], (c[3] / 255) * alpha, multiply);
       }
     }, shape);
     this._markPaintDamage();
@@ -18892,6 +18953,7 @@ class _Canvas2D {
   // honoured; arcs are stroked as a circle outline of the same width.
   stroke() {
     if (!this._path || this._path.length === 0) return;
+    if (this._defer('stroke', [])) return;
     const style = this._resolvePaint(this.strokeStyle);
     const lw = Math.max(1, Math.round(this.lineWidth || 1));
     const half = (lw - 1) / 2;
@@ -19049,6 +19111,12 @@ class _Canvas2D {
   createConicGradient() { return { addColorStop(){} }; }
   getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false }; }
 }
+// Captured now: a page that wraps these methods must not see drawing replayed.
+const _canvasPaint = {
+  fillRect: _Canvas2D.prototype.fillRect, clearRect: _Canvas2D.prototype.clearRect,
+  strokeRect: _Canvas2D.prototype.strokeRect, fillText: _Canvas2D.prototype.fillText,
+  fill: _Canvas2D.prototype.fill, stroke: _Canvas2D.prototype.stroke,
+};
 
 const _canvasInstances = new WeakSet();
 const _canvasHas = WeakSet.prototype.has.bind(_canvasInstances);

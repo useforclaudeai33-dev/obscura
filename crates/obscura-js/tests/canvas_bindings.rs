@@ -112,3 +112,54 @@ fn empty_canvas_dimensions_do_not_read_string_prototype_indices() {
         }
     })()"#).unwrap(),json!([300,150]));
 }
+
+/// Drawing nobody reads is only noted down. What it depended on at the time,
+/// not what a script changed afterwards, decides the pixels it gives later.
+#[test]
+fn canvas_drawing_read_late_matches_drawing_read_at_once() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const draw = (early) => {
+            const c = document.createElement('canvas'); c.width = 24; c.height = 16;
+            const x = c.getContext('2d');
+            const read = () => { if (early) x.getImageData(0, 0, 1, 1); };
+            read();
+            const g = x.createRadialGradient(8, 8, 0, 8, 8, 9);
+            g.addColorStop(0, '#ff0000'); g.addColorStop(1, 'rgba(0,0,255,0.2)');
+            x.fillStyle = g; x.fillRect(0, 0, 20, 16); read();
+            g.addColorStop(0.5, '#00ff00');
+            x.globalAlpha = 0.5; x.fillStyle = 'white'; x.fillRect(3, 3, 5, 5); read();
+            x.globalAlpha = 1; x.beginPath(); x.moveTo(1, 1); x.lineTo(20, 2); x.lineTo(9, 14);
+            x.fill(); x.lineTo(23, 15); x.strokeStyle = 'blue'; x.stroke(); read();
+            x.save(); x.beginPath(); x.rect(10, 4, 6, 6); x.clip(); x.fillText('ab', 9, 11); x.restore();
+            x.clearRect(2, 12, 4, 2); x.fillStyle = 'black';
+            return x;
+        };
+        const pixels = (x) => x.getImageData(0, 0, 24, 16).data.join();
+        const late = draw(false), wrapped = [];
+        late.fillRect = () => wrapped.push('fillRect');
+        const data = pixels(late), other = document.createElement('canvas');
+        const copy = other.getContext('2d'); copy.drawImage(draw(false).canvas, 0, 0);
+        const direct = document.createElement('canvas').getContext('2d'); direct.drawImage(draw(true).canvas, 0, 0);
+        return [data === pixels(draw(true)), new Set(data.split(',')).size > 4, late.fillStyle, wrapped,
+            other.toDataURL() === direct.canvas.toDataURL(), draw(false).canvas.toDataURL() === draw(true).canvas.toDataURL()];
+    })()"#).unwrap(), json!([true, true, "black", [], true, true]));
+}
+
+#[cfg(not(feature = "render"))]
+#[test]
+fn canvas_drawing_nobody_reads_costs_no_pixels() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const c = document.createElement('canvas'); c.width = c.height = 4096;
+        const x = c.getContext('2d');
+        for (let i = 0; i < 2000; i++) x.fillRect(i, i, 2000, 2000);
+        const kept = x._pixels === null && x._pending.length;
+        x.fillStyle = '#123456'; x.fillRect(0, 0, 4096, 4096);
+        const covered = x._pending.length; x.clearRect(0, 0, 4096, 4096);
+        const small = document.createElement('canvas'); small.width = small.height = 8;
+        const y = small.getContext('2d');
+        for (let i = 0; i < 500; i++) y.fillRect(0, 0, 1, 1);
+        return [kept, covered, x._pending.length, y._pending];
+    })()"#).unwrap(), json!([2000, 1, 0, null]));
+}
