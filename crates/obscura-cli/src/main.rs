@@ -641,13 +641,16 @@ const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
 /// 16 ms frame into a 31 ms one. Browsers ask for a 1 ms tick while they run;
 /// Windows drops the request when the process exits. Windows 11 also ignores
 /// the request of a process without a visible window whenever it sees fit,
-/// which a headless browser always is, so opt out of that as well.
+/// which a headless browser always is, and may run it on the slow cores at a
+/// reduced clock (EcoQoS), where decoding a page's images stalls frames for
+/// hundreds of milliseconds. Opt out of both.
 #[cfg(windows)]
-fn request_fine_timers() {
+fn request_full_speed() {
     use std::ffi::c_void;
     #[repr(C)]
     struct PowerThrottling { version: u32, control: u32, state: u32 }
     const PROCESS_POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
     const IGNORE_TIMER_RESOLUTION: u32 = 4;
     #[link(name = "winmm")]
     unsafe extern "system" {
@@ -658,22 +661,26 @@ fn request_fine_timers() {
         fn GetCurrentProcess() -> *mut c_void;
         fn SetProcessInformation(process: *mut c_void, class: i32, info: *const c_void, size: u32) -> i32;
     }
-    let keep = PowerThrottling { version: 1, control: IGNORE_TIMER_RESOLUTION, state: 0 };
     // SAFETY: the current-process pseudo handle is always valid, and `keep`
-    // outlives the call. Windows 10 rejects the unknown flag, which it does
-    // not need, and changes nothing.
-    unsafe {
-        timeBeginPeriod(1);
+    // outlives the call.
+    let opt_out = |control| unsafe {
+        let keep = PowerThrottling { version: 1, control, state: 0 };
         SetProcessInformation(GetCurrentProcess(), PROCESS_POWER_THROTTLING,
-            (&raw const keep).cast(), size_of::<PowerThrottling>() as u32);
+            (&raw const keep).cast(), size_of::<PowerThrottling>() as u32) != 0
+    };
+    // SAFETY: takes no pointers.
+    unsafe { timeBeginPeriod(1) };
+    // Windows 10 knows only the first flag and rejects a call that names both.
+    if !opt_out(EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION) {
+        opt_out(EXECUTION_SPEED);
     }
 }
 
 #[cfg(not(windows))]
-fn request_fine_timers() {}
+fn request_full_speed() {}
 
 fn main() -> anyhow::Result<()> {
-    request_fine_timers();
+    request_full_speed();
     std::thread::Builder::new()
         .name("obscura-main".to_string())
         // V8 derives its stack guard from the current native thread. Deep but
